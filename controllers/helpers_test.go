@@ -2558,3 +2558,30 @@ func TestGetPrismCentralConvergedV4ClientForCluster_EdgeCases(t *testing.T) {
 		assert.Error(t, err)
 	})
 }
+
+func TestEnsureProviderID(t *testing.T) {
+	vmUUID := "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+
+	t.Run("sets providerID from vmUUID when empty", func(t *testing.T) {
+		nm := &infrav1.NutanixMachine{}
+		ensureProviderID(nm, vmUUID)
+		assert.Equal(t, GenerateProviderID(vmUUID), nm.Spec.ProviderID)
+	})
+
+	t.Run("does not overwrite an existing providerID", func(t *testing.T) {
+		existing := "nutanix://already-set"
+		nm := &infrav1.NutanixMachine{Spec: infrav1.NutanixMachineSpec{ProviderID: existing}}
+		ensureProviderID(nm, vmUUID)
+		assert.Equal(t, existing, nm.Spec.ProviderID)
+	})
+
+	t.Run("no-op when vmUUID is empty", func(t *testing.T) {
+		nm := &infrav1.NutanixMachine{}
+		ensureProviderID(nm, "")
+		assert.Empty(t, nm.Spec.ProviderID)
+	})
+
+	t.Run("no-op when NutanixMachine is nil", func(t *testing.T) {
+		ensureProviderID(nil, vmUUID)
+	})
+}
