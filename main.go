@@ -342,6 +342,21 @@ func setupNutanixMachineController(ctx context.Context, mgr manager.Manager, sec
 	return nil
 }
 
+func setupNutanixMachineFailureController(mgr manager.Manager, opts ...controllers.ControllerConfigOpts) error {
+	failureCtrl, err := controllers.NewNutanixMachineFailureReconciler(
+		mgr.GetClient(),
+		mgr.GetScheme(),
+		opts...,
+	)
+	if err != nil {
+		return fmt.Errorf("unable to create NutanixMachineFailure controller: %w", err)
+	}
+	if err := failureCtrl.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("unable to setup NutanixMachineFailure controller with manager: %w", err)
+	}
+	return nil
+}
+
 func setupNutanixFailureDomainController(ctx context.Context, mgr manager.Manager, secretInformer coreinformers.SecretInformer,
 	configMapInformer coreinformers.ConfigMapInformer, opts ...controllers.ControllerConfigOpts,
 ) error {
@@ -510,6 +525,10 @@ func runManager(ctx context.Context, mgr manager.Manager, config *managerConfig)
 	}
 
 	if err := setupNutanixMachineController(ctx, mgr, secretInformer, configMapInformer, machineControllerOpts...); err != nil {
+		return fmt.Errorf("unable to setup controllers: %w", err)
+	}
+
+	if err := setupNutanixMachineFailureController(mgr, machineControllerOpts...); err != nil {
 		return fmt.Errorf("unable to setup controllers: %w", err)
 	}
 

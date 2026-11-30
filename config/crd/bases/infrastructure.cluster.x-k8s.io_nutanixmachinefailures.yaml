@@ -1,0 +1,581 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.21.0
+  labels:
+    clusterctl.cluster.x-k8s.io/move: ""
+  name: nutanixmachinefailures.infrastructure.cluster.x-k8s.io
+spec:
+  group: infrastructure.cluster.x-k8s.io
+  names:
+    categories:
+    - cluster-api
+    kind: NutanixMachineFailure
+    listKind: NutanixMachineFailureList
+    plural: nutanixmachinefailures
+    shortNames:
+    - nmfail
+    singular: nutanixmachinefailure
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - description: NutanixMachine this record preserves
+      jsonPath: .spec.nutanixMachineRef.name
+      name: Machine
+      type: string
+    - description: Preserved failure reason
+      jsonPath: .status.failureReason
+      name: Reason
+      type: string
+    - description: Prism resource the error is about
+      jsonPath: .status.failedResources[0]
+      name: Resource
+      type: string
+    - description: NutanixMachine has been removed
+      jsonPath: .status.machineDeleted
+      name: Deleted
+      type: boolean
+    - description: Failure cleared before deletion
+      jsonPath: .status.recovered
+      name: Recovered
+      type: boolean
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1beta1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          NutanixMachineFailure preserves a NutanixMachine failure after Machine Health
+          Check, or any other deleter, removes the Machine and its NutanixMachine.
+          It is an extra record. It does not change NutanixMachine or Machine status.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              NutanixMachineFailureSpec identifies the machine the record belongs to.
+              The failure controller writes spec. Users do not author these objects.
+            properties:
+              clusterName:
+                description: clusterName is the Cluster that owns the machine.
+                type: string
+              controlPlaneRef:
+                description: controlPlaneRef is the control plane object above control
+                  plane machines.
+                properties:
+                  apiVersion:
+                    description: apiVersion is set for control-plane owners.
+                    type: string
+                  kind:
+                    description: kind is set for control-plane owners, whose kind
+                      is not fixed.
+                    type: string
+                  name:
+                    description: name is the object name.
+                    minLength: 1
+                    type: string
+                  uid:
+                    description: uid is the object UID at the time the failure was
+                      observed.
+                    type: string
+                required:
+                - name
+                type: object
+              machineDeploymentRef:
+                description: |-
+                  machineDeploymentRef is the MachineDeployment above worker machines.
+                  The record is deliberately not owned by the MachineDeployment: control
+                  plane machines have no MachineDeployment, and a future rollout of the
+                  deployment must not delete the history.
+                properties:
+                  apiVersion:
+                    description: apiVersion is set for control-plane owners.
+                    type: string
+                  kind:
+                    description: kind is set for control-plane owners, whose kind
+                      is not fixed.
+                    type: string
+                  name:
+                    description: name is the object name.
+                    minLength: 1
+                    type: string
+                  uid:
+                    description: uid is the object UID at the time the failure was
+                      observed.
+                    type: string
+                required:
+                - name
+                type: object
+              machineRef:
+                description: machineRef is the Cluster API Machine, when it could
+                  be resolved.
+                properties:
+                  apiVersion:
+                    description: apiVersion is set for control-plane owners.
+                    type: string
+                  kind:
+                    description: kind is set for control-plane owners, whose kind
+                      is not fixed.
+                    type: string
+                  name:
+                    description: name is the object name.
+                    minLength: 1
+                    type: string
+                  uid:
+                    description: uid is the object UID at the time the failure was
+                      observed.
+                    type: string
+                required:
+                - name
+                type: object
+              machineSetRef:
+                description: machineSetRef is the MachineSet above the Machine, when
+                  present.
+                properties:
+                  apiVersion:
+                    description: apiVersion is set for control-plane owners.
+                    type: string
+                  kind:
+                    description: kind is set for control-plane owners, whose kind
+                      is not fixed.
+                    type: string
+                  name:
+                    description: name is the object name.
+                    minLength: 1
+                    type: string
+                  uid:
+                    description: uid is the object UID at the time the failure was
+                      observed.
+                    type: string
+                required:
+                - name
+                type: object
+              nutanixMachineRef:
+                description: nutanixMachineRef is the NutanixMachine this record preserves.
+                properties:
+                  apiVersion:
+                    description: apiVersion is set for control-plane owners.
+                    type: string
+                  kind:
+                    description: kind is set for control-plane owners, whose kind
+                      is not fixed.
+                    type: string
+                  name:
+                    description: name is the object name.
+                    minLength: 1
+                    type: string
+                  uid:
+                    description: uid is the object UID at the time the failure was
+                      observed.
+                    type: string
+                required:
+                - name
+                type: object
+            required:
+            - nutanixMachineRef
+            type: object
+          status:
+            description: NutanixMachineFailureStatus is the preserved failure.
+            properties:
+              conditions:
+                description: |-
+                  conditions are the failure conditions copied from the NutanixMachine.
+                  Informational progress conditions are not copied.
+                items:
+                  description: FailureConditionSnapshot is a copy of one failure condition.
+                  properties:
+                    message:
+                      description: message is the condition message.
+                      type: string
+                    reason:
+                      description: reason is the condition reason.
+                      type: string
+                    severity:
+                      description: severity is the v1beta1 condition severity.
+                      type: string
+                    source:
+                      description: source is v1beta1 or v1beta2.
+                      type: string
+                    status:
+                      description: status is True, False, or Unknown.
+                      type: string
+                    type:
+                      description: type is the condition type.
+                      type: string
+                  required:
+                  - source
+                  - status
+                  - type
+                  type: object
+                maxItems: 32
+                type: array
+              failedResources:
+                description: |-
+                  failedResources are the Prism resource kinds the error is about, most
+                  specific first.
+                items:
+                  type: string
+                maxItems: 16
+                type: array
+              failureMessage:
+                description: failureMessage is the best known error text.
+                maxLength: 9000
+                type: string
+              failureMessageTruncated:
+                description: failureMessageTruncated is true when failureMessage was
+                  shortened.
+                type: boolean
+              failurePresentAtDeletion:
+                description: |-
+                  failurePresentAtDeletion is true when the machine still had a failure
+                  when it was removed. A recovered machine that is later deleted stays false.
+                type: boolean
+              failureReason:
+                description: failureReason is the best known reason. See failureReasonSource.
+                type: string
+              failureReasonSource:
+                description: failureReasonSource says where failureReason and failureMessage
+                  were copied from.
+                type: string
+              firstObservedTime:
+                description: firstObservedTime is when this machine UID was first
+                  recorded as failing.
+                format: date-time
+                type: string
+              involvedResources:
+                description: involvedResources are the Prism resource kinds referenced
+                  by the machine.
+                items:
+                  type: string
+                maxItems: 32
+                type: array
+              lastObservedTime:
+                description: lastObservedTime is when the failure content or deletion
+                  state last changed.
+                format: date-time
+                type: string
+              machineDeleted:
+                description: |-
+                  machineDeleted is true after the NutanixMachine has been removed.
+                  The record itself is kept.
+                type: boolean
+              machineDeletedTime:
+                description: machineDeletedTime is when the NutanixMachine removal
+                  was observed.
+                format: date-time
+                type: string
+              machineFailureMessage:
+                description: machineFailureMessage is status.failureMessage of the
+                  NutanixMachine.
+                maxLength: 9000
+                type: string
+              machineFailureReason:
+                description: |-
+                  machineFailureReason is status.failureReason of the NutanixMachine.
+                  Empty when CAPX had not set it yet.
+                type: string
+              observationCount:
+                description: observationCount counts distinct failure-content updates
+                  for this machine UID.
+                format: int32
+                type: integer
+              recovered:
+                description: |-
+                  recovered is true when a later observation found the failure cleared
+                  while the NutanixMachine still existed.
+                type: boolean
+              recoveredTime:
+                description: recoveredTime is when the failure was observed cleared.
+                format: date-time
+                type: string
+              resourceContext:
+                description: resourceContext is the machine configuration copied before
+                  deletion.
+                properties:
+                  additionalCategories:
+                    description: additionalCategories are spec.additionalCategories.
+                    items:
+                      description: FailureCategoryRef is a Prism category key/value
+                        copied from the machine spec.
+                      properties:
+                        key:
+                          description: key is the category key.
+                          type: string
+                        value:
+                          description: value is the category value.
+                          type: string
+                      type: object
+                    maxItems: 64
+                    type: array
+                  addresses:
+                    description: addresses are status.addresses.
+                    items:
+                      description: FailureAddressSnapshot is one address copied from
+                        the machine status.
+                      properties:
+                        address:
+                          description: address is the address value.
+                          type: string
+                        type:
+                          description: type is the address type.
+                          type: string
+                      required:
+                      - address
+                      - type
+                      type: object
+                    maxItems: 32
+                    type: array
+                  bootType:
+                    description: bootType is spec.bootType.
+                    type: string
+                  cluster:
+                    description: cluster is the Prism Element cluster from spec.cluster.
+                    properties:
+                      deviceID:
+                        description: deviceID is set for GPU resources identified
+                          by device ID.
+                        format: int64
+                        type: integer
+                      name:
+                        description: name is the Prism resource name.
+                        type: string
+                      type:
+                        description: type is name or uuid when known.
+                        type: string
+                      uuid:
+                        description: uuid is the Prism resource UUID.
+                        type: string
+                    type: object
+                  dataDisks:
+                    description: dataDisks are spec.dataDisks.
+                    items:
+                      description: FailureDiskRef is one data disk the machine was
+                        configured to attach.
+                      properties:
+                        adapterType:
+                          description: adapterType is the disk adapter.
+                          type: string
+                        dataSource:
+                          description: dataSource is the image or source the disk
+                            was cloned from, when set.
+                          properties:
+                            deviceID:
+                              description: deviceID is set for GPU resources identified
+                                by device ID.
+                              format: int64
+                              type: integer
+                            name:
+                              description: name is the Prism resource name.
+                              type: string
+                            type:
+                              description: type is name or uuid when known.
+                              type: string
+                            uuid:
+                              description: uuid is the Prism resource UUID.
+                              type: string
+                          type: object
+                        deviceIndex:
+                          description: deviceIndex is the disk address index.
+                          format: int32
+                          type: integer
+                        deviceType:
+                          description: deviceType is Disk or CDRom.
+                          type: string
+                        diskSize:
+                          description: diskSize is the Quantity string from the machine
+                            spec.
+                          type: string
+                        storageContainer:
+                          description: storageContainer is the Prism storage container,
+                            when set.
+                          properties:
+                            deviceID:
+                              description: deviceID is set for GPU resources identified
+                                by device ID.
+                              format: int64
+                              type: integer
+                            name:
+                              description: name is the Prism resource name.
+                              type: string
+                            type:
+                              description: type is name or uuid when known.
+                              type: string
+                            uuid:
+                              description: uuid is the Prism resource UUID.
+                              type: string
+                          type: object
+                      type: object
+                    maxItems: 32
+                    type: array
+                  failureDomain:
+                    description: failureDomain is status.failureDomain.
+                    type: string
+                  gpus:
+                    description: gpus are spec.gpus.
+                    items:
+                      description: |-
+                        FailureResourceRef is a Prism resource named by the machine spec.
+                        Fields are optional strings so a partial identifier still round-trips after
+                        the NutanixMachine is gone.
+                      properties:
+                        deviceID:
+                          description: deviceID is set for GPU resources identified
+                            by device ID.
+                          format: int64
+                          type: integer
+                        name:
+                          description: name is the Prism resource name.
+                          type: string
+                        type:
+                          description: type is name or uuid when known.
+                          type: string
+                        uuid:
+                          description: uuid is the Prism resource UUID.
+                          type: string
+                      type: object
+                    maxItems: 32
+                    type: array
+                  image:
+                    description: image is spec.image.
+                    properties:
+                      deviceID:
+                        description: deviceID is set for GPU resources identified
+                          by device ID.
+                        format: int64
+                        type: integer
+                      name:
+                        description: name is the Prism resource name.
+                        type: string
+                      type:
+                        description: type is name or uuid when known.
+                        type: string
+                      uuid:
+                        description: uuid is the Prism resource UUID.
+                        type: string
+                    type: object
+                  imageLookup:
+                    description: imageLookup is spec.imageLookup.
+                    properties:
+                      baseOS:
+                        description: baseOS is the base operating system used in the
+                          lookup.
+                        type: string
+                      format:
+                        description: format is the image name template.
+                        type: string
+                    type: object
+                  memorySize:
+                    description: memorySize is spec.memorySize.
+                    type: string
+                  project:
+                    description: project is spec.project.
+                    properties:
+                      deviceID:
+                        description: deviceID is set for GPU resources identified
+                          by device ID.
+                        format: int64
+                        type: integer
+                      name:
+                        description: name is the Prism resource name.
+                        type: string
+                      type:
+                        description: type is name or uuid when known.
+                        type: string
+                      uuid:
+                        description: uuid is the Prism resource UUID.
+                        type: string
+                    type: object
+                  providerID:
+                    description: providerID is spec.providerID.
+                    type: string
+                  subnets:
+                    description: subnets are spec.subnet.
+                    items:
+                      description: |-
+                        FailureResourceRef is a Prism resource named by the machine spec.
+                        Fields are optional strings so a partial identifier still round-trips after
+                        the NutanixMachine is gone.
+                      properties:
+                        deviceID:
+                          description: deviceID is set for GPU resources identified
+                            by device ID.
+                          format: int64
+                          type: integer
+                        name:
+                          description: name is the Prism resource name.
+                          type: string
+                        type:
+                          description: type is name or uuid when known.
+                          type: string
+                        uuid:
+                          description: uuid is the Prism resource UUID.
+                          type: string
+                      type: object
+                    maxItems: 32
+                    type: array
+                  systemDiskSize:
+                    description: systemDiskSize is spec.systemDiskSize.
+                    type: string
+                  vcpuSockets:
+                    description: vcpuSockets is spec.vcpuSockets.
+                    format: int32
+                    type: integer
+                  vcpusPerSocket:
+                    description: vcpusPerSocket is spec.vcpusPerSocket.
+                    format: int32
+                    type: integer
+                  vmCreateFailureCount:
+                    description: vmCreateFailureCount is the Prism create failure
+                      counter annotation.
+                    format: int32
+                    type: integer
+                  vmCreateTaskID:
+                    description: vmCreateTaskID is the Prism task id annotation, when
+                      a create was in flight.
+                    type: string
+                  vmProfile:
+                    description: vmProfile is spec.vmProfile.
+                    properties:
+                      deviceID:
+                        description: deviceID is set for GPU resources identified
+                          by device ID.
+                        format: int64
+                        type: integer
+                      name:
+                        description: name is the Prism resource name.
+                        type: string
+                      type:
+                        description: type is name or uuid when known.
+                        type: string
+                      uuid:
+                        description: uuid is the Prism resource UUID.
+                        type: string
+                    type: object
+                  vmUUID:
+                    description: vmUUID is status.vmUUID.
+                    type: string
+                type: object
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
