@@ -72,7 +72,7 @@ func (c *cachedDoc) store(entity any) {
 	c.doc = doc
 }
 
-func (c *cachedDoc) invalidate() { c.doc = nil }
+// func (c *cachedDoc) invalidate() { c.doc = nil }
 
 type vmRecord struct {
 	vm      *vmmconfig.Vm
