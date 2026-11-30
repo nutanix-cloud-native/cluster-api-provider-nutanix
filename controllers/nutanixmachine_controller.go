@@ -92,8 +92,17 @@ var errVMCreationInProgress = errors.New("vm creation task still in progress")
 // drop the annotation and fall back to the idempotent getOrCreateVM path.
 var errVMCreationTaskNotFound = errors.New("vm creation task not found")
 
-// vmEntityRel is the Prism entity type for an AHV VM on a task's EntitiesAffected list.
-const vmEntityRel = "vmm:ahv:vm"
+// vmEntityRel is the Prism v4 Rel for an AHV VM on a create task's EntitiesAffected
+// list. Real PC and ntnx-sim report "vmm:ahv:config:vm". "vmm:ahv:vm" is accepted
+// as well because some Prism builds omit the config segment.
+const (
+	vmEntityRel      = "vmm:ahv:config:vm"
+	vmEntityRelShort = "vmm:ahv:vm"
+)
+
+func isVMTaskEntityRel(rel string) bool {
+	return rel == vmEntityRel || rel == vmEntityRelShort
+}
 
 // isVMCreationInProgress reports whether err is (or wraps) errVMCreationInProgress.
 func isVMCreationInProgress(err error) bool {
@@ -673,22 +682,17 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 	// task is still running. A missing task falls through to the full create path.
 	var vm *vmmconfig.Vm
 	if taskID := rctx.NutanixMachine.Annotations[VMCreationTaskIDAnnotation]; taskID != "" && rctx.NutanixMachine.Status.VmUUID == "" {
-		vm, err = r.pollPendingVMCreation(rctx, taskID)
-		if isVMCreationInProgress(err) {
+		pollVM, pollErr := r.pollPendingVMCreation(rctx, taskID)
+		switch {
+		case pollErr == nil:
+			vm = pollVM
+		case isVMCreationInProgress(pollErr):
 			log.Info(fmt.Sprintf("VM %s creation is still in progress; requeueing.", rctx.Machine.Name))
 			return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
-		}
-		if isVMCreationTaskNotFound(err) || isPrismTaskFailed(err) {
-			// Annotation is already cleared. Fall through into getOrCreateVM so
-			// adoptVMAfterFailedCreate and recoverStickyFailedVMCreate (#818)
-			// still run: adopt the VM if Prism created one, otherwise backoff
-			// and retry with a new request-id. failureReason is set only on
-			// the 4th confirmed failure.
-			vm = nil
-			err = nil
-		} else if err != nil {
-			log.Error(err, fmt.Sprintf("Failed to create VM %s.", rctx.Machine.Name))
-			return reconcile.Result{}, err
+		case isVMCreationTaskNotFound(pollErr) || isPrismTaskFailed(pollErr):
+		default:
+			log.Error(pollErr, fmt.Sprintf("Failed to create VM %s.", rctx.Machine.Name))
+			return reconcile.Result{}, pollErr
 		}
 	}
 
@@ -2685,9 +2689,11 @@ func (r *NutanixMachineReconciler) vmFromSucceededCreateTask(rctx *nctx.MachineC
 		}
 	}
 	if len(found) != 1 || found[0] == nil {
+		// Do not SetFailureStatus. A succeeded create with no VM-typed entity
+		// (wrong Rel, delayed entitiesAffected) still leaves a VM on PC. Clear
+		// the task annotation so getOrCreateVM can FindVM-by-name and adopt.
 		clearVMCreationTaskID(rctx.NutanixMachine)
-		errorMsg := fmt.Errorf("failed to create VM %s: task %s completed but expected exactly 1 VM, got %d", vmName, ptr.Deref(task.ExtId, ""), len(found))
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		errorMsg := fmt.Errorf("failed to create VM %s: task %s completed but expected exactly 1 VM, got %d: %w", vmName, ptr.Deref(task.ExtId, ""), len(found), errVMCreationTaskNotFound)
 		return nil, errorMsg
 	}
 	return found[0], nil
@@ -2702,7 +2708,7 @@ func vmExtIDsFromTask(task *prismModels.Task) []string {
 		if ref.ExtId == nil || *ref.ExtId == "" {
 			continue
 		}
-		if ref.Rel != nil && *ref.Rel != "" && *ref.Rel != vmEntityRel {
+		if ref.Rel != nil && *ref.Rel != "" && !isVMTaskEntityRel(*ref.Rel) {
 			continue
 		}
 		if slices.Contains(ids, *ref.ExtId) {

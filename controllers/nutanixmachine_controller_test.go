@@ -4992,6 +4992,73 @@ func Test_pollPendingVMCreation(t *testing.T) {
 		assert.Equal(t, taskUUID, ntnxMachine.Annotations[VMCreationTaskIDAnnotation])
 	})
 
+	t.Run("succeeded resolves a VM whose Rel is vmm:ahv:config:vm", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockConvergedClient := NewMockConvergedClient(ctrl)
+		mockConvergedClient.MockTasks.EXPECT().Get(ctx, taskUUID).Return(&prismModels.Task{
+			ExtId:  ptr.To(taskUUID),
+			Status: ptr.To(prismModels.TASKSTATUS_SUCCEEDED),
+			EntitiesAffected: []prismModels.EntityReference{
+				{ExtId: ptr.To(vmUUID), Rel: ptr.To("vmm:ahv:config:vm")},
+			},
+		}, nil)
+		mockConvergedClient.MockVMs.EXPECT().Get(ctx, vmUUID).Return(createdVM, nil)
+
+		stored := newMachine()
+		scheme := runtime.NewScheme()
+		require.NoError(t, infrav1.AddToScheme(scheme))
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).WithStatusSubresource(stored).Build()
+
+		ntnxMachine := stored.DeepCopy()
+		rctx := &nctx.MachineContext{
+			Context:         ctx,
+			Machine:         &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: vmName}},
+			NutanixMachine:  ntnxMachine,
+			ConvergedClient: mockConvergedClient.Client,
+		}
+		reconciler := &NutanixMachineReconciler{Client: fakeClient}
+
+		vm, err := reconciler.pollPendingVMCreation(rctx, taskUUID)
+		require.NoError(t, err)
+		require.NotNil(t, vm)
+		assert.Equal(t, vmUUID, ptr.Deref(vm.ExtId, ""))
+		assert.Equal(t, vmUUID, ntnxMachine.Status.VmUUID)
+		assert.Empty(t, ntnxMachine.Annotations[VMCreationTaskIDAnnotation])
+		assert.Nil(t, ntnxMachine.Status.FailureReason)
+	})
+
+	t.Run("succeeded with no VM-typed entities falls through without failureReason", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockConvergedClient := NewMockConvergedClient(ctrl)
+		mockConvergedClient.MockTasks.EXPECT().Get(ctx, taskUUID).Return(&prismModels.Task{
+			ExtId:  ptr.To(taskUUID),
+			Status: ptr.To(prismModels.TASKSTATUS_SUCCEEDED),
+			EntitiesAffected: []prismModels.EntityReference{
+				{ExtId: ptr.To("disk-entity"), Rel: ptr.To("vmm:ahv:disk")},
+			},
+		}, nil)
+
+		ntnxMachine := newMachine()
+		rctx := &nctx.MachineContext{
+			Context:         ctx,
+			Machine:         &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: vmName}},
+			NutanixMachine:  ntnxMachine,
+			ConvergedClient: mockConvergedClient.Client,
+		}
+		reconciler := &NutanixMachineReconciler{}
+
+		vm, err := reconciler.pollPendingVMCreation(rctx, taskUUID)
+		require.Error(t, err)
+		assert.True(t, isVMCreationTaskNotFound(err), "got %v", err)
+		assert.Nil(t, vm)
+		assert.Nil(t, ntnxMachine.Status.FailureReason)
+		assert.Empty(t, ntnxMachine.Annotations[VMCreationTaskIDAnnotation])
+	})
+
 	t.Run("succeeded resolves one VM and clears the annotation", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()

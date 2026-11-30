@@ -45,6 +45,7 @@ func cloneWithETag[T any](entity *T, etag string) T {
 	setETag(&cp, etag)
 	return cp
 }
+
 func setETag(entity any, etag string) {
 	v := reflect.ValueOf(entity)
 	if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {
