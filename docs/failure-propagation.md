@@ -123,8 +123,7 @@ machine, and checks the record still has the image error. The spec shortens
 `nodeStartupTimeout` to one minute. The default template is still 10 minutes.
 
 ```shell
-make e2e-test E2E_LABEL='failure-propagation'
+LABEL_FILTERS='failure-propagation' make test-e2e-cilium
 ```
 
-Use the repository's e2e target name if it differs. The spec is built with
-`-tags e2e`.
+The spec is built with `-tags e2e`. The default template timeout stays 10 minutes.
