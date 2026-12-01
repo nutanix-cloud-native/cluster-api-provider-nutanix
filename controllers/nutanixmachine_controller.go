@@ -2258,6 +2258,10 @@ func setVMProvisionedTaskFailedCondition(rctx *nctx.MachineContext, attempt int,
 	} else {
 		msg = fmt.Sprintf("Prism VM create failed (attempt %d/%d); will retry after %s: %v", attempt, maxFailedVMCreateAttempts, retryAfter, createErr)
 	}
+	markVMProvisionedTaskFailed(rctx, msg)
+}
+
+func markVMProvisionedTaskFailed(rctx *nctx.MachineContext, msg string) {
 	v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.VMProvisionedTaskFailed, capiv1beta1.ConditionSeverityError, "%s", msg)
 	v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
 		Type:    string(infrav1.VMProvisionedCondition),
@@ -2267,13 +2271,17 @@ func setVMProvisionedTaskFailedCondition(rctx *nctx.MachineContext, attempt int,
 	})
 }
 
-// adoptVMAfterFailedCreate re-reads Prism after a confirmed CreateVm task failure.
-// The lookup at the start of getOrCreateVM ran before this attempt, so it cannot see a
-// VM this task just created. A hit adopts that VM and leaves the request id in place.
+// adoptVMAfterFailedCreate re-reads Prism after a create failure that may have left a VM.
+// Runs for Prism task failures and for ClassAccepted sync errors (e.g. 409 already exists).
+// Terminal classifications skip adopt. A hit adopts that VM and leaves the request id in place.
 // A lookup error also leaves the request id in place: clearing it without confirming
 // the VM is absent can create a second VM once backoff expires.
 func (r *NutanixMachineReconciler) adoptVMAfterFailedCreate(rctx *nctx.MachineContext, createErr error, projectExtID *string) (*vmmconfig.Vm, error) {
-	if !isPrismTaskFailed(createErr) {
+	class := services.ClassifyError(createErr)
+	if class == services.ClassTerminal {
+		return nil, nil
+	}
+	if class != services.ClassAccepted && !isPrismTaskFailed(createErr) {
 		return nil, nil
 	}
 
@@ -2592,6 +2600,27 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 	log.Info(fmt.Sprintf("Creating VM with name %s for cluster %s", vmName, rctx.NutanixCluster.Name))
 	vm, err = createAndWaitForVM(v4Converged.WithRequestID(ctx, requestID), rctx, vm, vmName)
 	if err != nil {
+		class := services.ClassifyError(err)
+		if class == services.ClassTerminal {
+			if isPrismTaskFailed(err) {
+				markVMProvisionedTaskFailed(rctx, fmt.Sprintf("Prism VM create failed with a non-retryable error; not retrying: %v", err))
+			}
+			// failureReason may already be set by vmCreateFailure for sync errors.
+			rctx.SetFailureStatus(createErrorFailureReason, err)
+			return nil, err
+		}
+		if class == services.ClassAccepted {
+			adopted, adoptErr := r.adoptVMAfterFailedCreate(rctx, err, effectiveProjectExtID)
+			if adoptErr != nil {
+				return nil, adoptErr
+			}
+			if adopted != nil {
+				return adopted, nil
+			}
+			// Code said the VM exists. FindVM did not find it.
+			rctx.SetFailureStatus(createErrorFailureReason, err)
+			return nil, err
+		}
 		adopted, adoptErr := r.adoptVMAfterFailedCreate(rctx, err, effectiveProjectExtID)
 		if adoptErr != nil || adopted != nil {
 			return adopted, adoptErr
@@ -2839,16 +2868,13 @@ func createAndWaitForVM(ctx context.Context, rctx *nctx.MachineContext, vm *vmmc
 		log.Info(fmt.Sprintf("VM creation task %s for VM %s is CANCELING; requeueing", taskUUID, vmName))
 		return nil, errVMCreationInProgress
 	case prismModels.TASKSTATUS_FAILED, prismModels.TASKSTATUS_CANCELED:
-		// #818 owns this failure. Do not SetFailureStatus here: reconcileNormal
-		// stops when failureReason is set, which skips adoptVMAfterFailedCreate
-		// and the 4-attempt backoff, and leaves the request-id annotation set.
-		// The error text must match isPrismTaskFailed.
+		// Do not SetFailureStatus here: callers classify and decide adopt / sticky backoff.
 		clearVMCreationTaskID(rctx.NutanixMachine)
 		var taskErr error
 		if *task.Status == prismModels.TASKSTATUS_CANCELED {
 			taskErr = fmt.Errorf("task %s was canceled: %w", taskUUID, converged.ErrTaskFailed)
 		} else {
-			taskErr = fmt.Errorf("task %s failed: %w", taskUUID, converged.ErrTaskFailed)
+			taskErr = taskFailedErrorFromPrismTask(taskUUID, task)
 		}
 		taskErr = enrichTaskErrorWithFailedSubtasks(ctx, convergedClient, taskUUID, taskErr)
 		return nil, fmt.Errorf("failed to create VM %s: %w", vmName, taskErr)
@@ -2903,14 +2929,13 @@ func (r *NutanixMachineReconciler) pollPendingVMCreation(rctx *nctx.MachineConte
 		log.Info(fmt.Sprintf("VM creation task %s for VM %s is CANCELING; requeueing", taskUUID, vmName))
 		return nil, errVMCreationInProgress
 	case prismModels.TASKSTATUS_FAILED, prismModels.TASKSTATUS_CANCELED:
-		// Same contract as createAndWaitForVM: callers hand this to #818.
-		// Do not SetFailureStatus.
+		// Same contract as createAndWaitForVM: callers classify and decide adopt / sticky backoff.
 		clearVMCreationTaskID(rctx.NutanixMachine)
 		var taskErr error
 		if *task.Status == prismModels.TASKSTATUS_CANCELED {
 			taskErr = fmt.Errorf("task %s was canceled: %w", taskUUID, converged.ErrTaskFailed)
 		} else {
-			taskErr = fmt.Errorf("task %s failed: %w", taskUUID, converged.ErrTaskFailed)
+			taskErr = taskFailedErrorFromPrismTask(taskUUID, task)
 		}
 		taskErr = enrichTaskErrorWithFailedSubtasks(ctx, rctx.ConvergedClient, taskUUID, taskErr)
 		return nil, fmt.Errorf("failed to create VM %s: %w", vmName, taskErr)
@@ -2988,11 +3013,17 @@ func (r *NutanixMachineReconciler) adoptCreatedVM(rctx *nctx.MachineContext, vm 
 }
 
 func vmCreateFailure(rctx *nctx.MachineContext, vmName string, err error) error {
-	errorMsg := fmt.Errorf("failed to create VM %s: %w", vmName, err)
-	if !isRetryableAPIError(err) {
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+	wrapped := fmt.Errorf("failed to create VM %s: %w", vmName, err)
+	switch services.ClassifyError(err) {
+	case services.ClassAccepted:
+		// Caller runs FindVM. Do not set failureReason yet.
+		return wrapped
+	case services.ClassTerminal:
+		rctx.SetFailureStatus(createErrorFailureReason, wrapped)
+		return wrapped
+	default:
+		return wrapped // retriable / unknown: no failureReason
 	}
-	return errorMsg
 }
 
 // deployVMFromProfile deploys a VM from a VM profile
