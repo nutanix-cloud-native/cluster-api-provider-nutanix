@@ -128,6 +128,20 @@ func clearVMCreationTaskID(machine *infrav1.NutanixMachine) {
 	delete(machine.Annotations, VMCreationTaskIDAnnotation)
 }
 
+func setVMDeletionTaskID(machine *infrav1.NutanixMachine, taskUUID string) {
+	if machine.Annotations == nil {
+		machine.Annotations = map[string]string{}
+	}
+	machine.Annotations[VMDeletionTaskIDAnnotation] = taskUUID
+}
+
+func clearVMDeletionTaskID(machine *infrav1.NutanixMachine) {
+	if machine.Annotations == nil {
+		return
+	}
+	delete(machine.Annotations, VMDeletionTaskIDAnnotation)
+}
+
 func init() {
 	minMachineSystemDiskSize = resource.MustParse("20Gi")
 	minMachineDataDiskSize = resource.MustParse("1Gi")
@@ -380,7 +394,6 @@ func (r *NutanixMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (reconcile.Result, error) {
 	ctx := rctx.Context
 	log := ctrl.LoggerFrom(ctx)
-	convergedClient := rctx.ConvergedClient
 	vmName := rctx.Machine.Name
 	log.Info(fmt.Sprintf("Handling deletion of VM: %s", vmName))
 	v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, capiv1beta1.DeletingReason, capiv1beta1.ConditionSeverityInfo, "")
@@ -399,6 +412,26 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 		errorMsg := fmt.Errorf("failed to get VM UUID during delete: %w", err)
 		log.Error(errorMsg, "failed to delete VM")
 		return reconcile.Result{}, errorMsg
+	}
+
+	return r.continueVMDeletion(rctx, vmUUID, true)
+}
+
+// continueVMDeletion polls a recorded delete task before looking the VM up.
+// allowSubmit is false after this reconcile has already called DeleteAsync, so a
+// task that finishes immediately is followed by one more lookup (to drop
+// finalizers when the VM is gone) without submitting a second delete in a loop.
+func (r *NutanixMachineReconciler) continueVMDeletion(rctx *nctx.MachineContext, vmUUID string, allowSubmit bool) (reconcile.Result, error) {
+	ctx := rctx.Context
+	log := ctrl.LoggerFrom(ctx)
+	convergedClient := rctx.ConvergedClient
+	vmName := rctx.Machine.Name
+
+	if taskID := rctx.NutanixMachine.Annotations[VMDeletionTaskIDAnnotation]; taskID != "" {
+		result, fallThrough, err := r.pollPendingVMDeletion(rctx, taskID)
+		if !fallThrough {
+			return result, err
+		}
 	}
 
 	// Check if VMUUID is absent
@@ -502,6 +535,11 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 		return reconcile.Result{RequeueAfter: detachVGRequeueAfter}, nil
 	}
 
+	if !allowSubmit {
+		log.Info(fmt.Sprintf("VM delete task for %s completed but VM %s with UUID %s is still present; requeueing", vmName, *vm.Name, targetUUID))
+		return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+
 	// Delete the VM since the VM was found (err was nil)
 	deleteTaskUUID, err := DeleteVM(ctx, convergedClient, vmName, targetUUID)
 	if err != nil {
@@ -517,8 +555,76 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 
 		return reconcile.Result{}, err
 	}
-	log.Info(fmt.Sprintf("Deletion task with UUID %s received for vm %s with UUID %s. Requeueing", deleteTaskUUID, vmName, targetUUID))
-	return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
+	// Record the task before the status check so a still-running delete is polled
+	// on the next reconcile instead of calling DeleteAsync again.
+	setVMDeletionTaskID(rctx.NutanixMachine, deleteTaskUUID)
+	log.Info(fmt.Sprintf("Deletion task with UUID %s received for vm %s with UUID %s", deleteTaskUUID, vmName, targetUUID))
+	return r.continueVMDeletion(rctx, vmUUID, false)
+}
+
+// pollPendingVMDeletion checks a previously submitted VM delete task once.
+//
+// fallThrough is true when the annotation was cleared and the caller should
+// continue with the normal VM lookup (task succeeded, or the task is gone).
+// Otherwise result and err are the reconcile outcome and the caller must return them.
+//
+//   - QUEUED/RUNNING/CANCELING, empty status, or a transient Tasks.Get error: requeue and keep the annotation.
+//   - SUCCEEDED or task not found: clear the annotation and fall through.
+//   - FAILED/CANCELED: clear the annotation, mark DeletionFailed, and return the error.
+func (r *NutanixMachineReconciler) pollPendingVMDeletion(rctx *nctx.MachineContext, taskUUID string) (reconcile.Result, bool, error) {
+	ctx := rctx.Context
+	log := ctrl.LoggerFrom(ctx)
+	vmName := ""
+	if rctx.Machine != nil {
+		vmName = rctx.Machine.Name
+	}
+
+	task, err := rctx.ConvergedClient.Tasks.Get(ctx, taskUUID)
+	if err != nil {
+		if converged.IsNotFound(err) {
+			log.Info(fmt.Sprintf("VM deletion task %s for VM %s was not found; falling back to VM lookup", taskUUID, vmName))
+			clearVMDeletionTaskID(rctx.NutanixMachine)
+			return reconcile.Result{}, true, nil
+		}
+		log.Info(fmt.Sprintf("failed to get VM deletion task %s for VM %s; will requeue: %v", taskUUID, vmName, err))
+		return reconcile.Result{RequeueAfter: 5 * time.Second}, false, nil
+	}
+	if task == nil || task.Status == nil {
+		log.Info(fmt.Sprintf("VM deletion task %s for VM %s has no status yet; will requeue", taskUUID, vmName))
+		return reconcile.Result{RequeueAfter: 5 * time.Second}, false, nil
+	}
+
+	switch *task.Status {
+	case prismModels.TASKSTATUS_SUCCEEDED:
+		log.Info(fmt.Sprintf("VM deletion task %s for VM %s succeeded", taskUUID, vmName))
+		clearVMDeletionTaskID(rctx.NutanixMachine)
+		return reconcile.Result{}, true, nil
+	case prismModels.TASKSTATUS_CANCELING:
+		log.Info(fmt.Sprintf("VM deletion task %s for VM %s is CANCELING; requeueing", taskUUID, vmName))
+		return reconcile.Result{RequeueAfter: 5 * time.Second}, false, nil
+	case prismModels.TASKSTATUS_FAILED, prismModels.TASKSTATUS_CANCELED:
+		clearVMDeletionTaskID(rctx.NutanixMachine)
+		var taskErr error
+		if *task.Status == prismModels.TASKSTATUS_CANCELED {
+			taskErr = fmt.Errorf("task %s was canceled: %w", taskUUID, converged.ErrTaskFailed)
+		} else {
+			taskErr = fmt.Errorf("task %s failed: %w", taskUUID, converged.ErrTaskFailed)
+		}
+		taskErr = enrichTaskErrorWithFailedSubtasks(ctx, rctx.ConvergedClient, taskUUID, taskErr)
+		errorMsg := fmt.Errorf("failed to delete VM %s: %w", vmName, taskErr)
+		log.Error(errorMsg, "failed to delete VM")
+		v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.DeletionFailed, capiv1beta1.ConditionSeverityWarning, "%s", errorMsg.Error())
+		v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+			Type:    string(infrav1.VMProvisionedCondition),
+			Status:  metav1.ConditionFalse,
+			Reason:  infrav1.DeletionFailed,
+			Message: errorMsg.Error(),
+		})
+		return reconcile.Result{}, false, errorMsg
+	default:
+		log.Info(fmt.Sprintf("VM deletion task %s for VM %s is %s; requeueing to re-check on a later reconcile", taskUUID, vmName, task.Status.GetName()))
+		return reconcile.Result{RequeueAfter: 5 * time.Second}, false, nil
+	}
 }
 
 // vmToDelete returns the AHV VM CAPX should delete for this Machine.

@@ -103,6 +103,11 @@ const (
 	// VM spec and calling Create again. It lives in an annotation, not status, for the same
 	// clusterctl-move reason as VMCreationRequestIDAnnotation.
 	VMCreationTaskIDAnnotation = "capx.nutanix.com/vm-creation-task-id"
+	// VMDeletionTaskIDAnnotation holds the Prism task UUID returned by the VM Delete call.
+	// While that task is still running, reconcile polls this task instead of calling Delete
+	// again. It lives in an annotation, not status, for the same clusterctl-move reason as
+	// VMCreationTaskIDAnnotation.
+	VMDeletionTaskIDAnnotation = "capx.nutanix.com/vm-deletion-task-id"
 
 	metroFailureDomainPrefix         = "NutanixMetro/"
 	metroSiteFailureDomainPrefix     = "NutanixMetroSite/"
