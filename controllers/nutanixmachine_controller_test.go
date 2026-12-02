@@ -4135,6 +4135,37 @@ func TestNutanixMachineReconciler_recoverStickyFailedVMCreate(t *testing.T) {
 		assert.Equal(t, existingRequestID, ntnxMachine.Annotations[VMCreationRequestIDAnnotation])
 		assert.Empty(t, ntnxMachine.Annotations[VMCreateRetryAfterAnnotation])
 	})
+
+	t.Run("clears the task id when only providerID records the VM so the task is not re-polled", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		existingRequestID := "c58c7742-7e3e-41d3-a333-d958095a799c"
+		vmUUID := "47be4497-e218-4800-6efc-400ee64592c2"
+		ntnxMachine := &infrav1.NutanixMachine{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "test-machine",
+				Annotations: map[string]string{
+					VMCreationRequestIDAnnotation: existingRequestID,
+					VMCreationTaskIDAnnotation:    "failed-task-uuid",
+				},
+			},
+			Spec: infrav1.NutanixMachineSpec{ProviderID: GenerateProviderID(vmUUID)},
+		}
+		reconciler := &NutanixMachineReconciler{Client: mockctlclient.NewMockClient(ctrl)}
+		rctx := &nctx.MachineContext{
+			Context:        context.Background(),
+			Machine:        &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: "test-machine"}},
+			NutanixMachine: ntnxMachine,
+		}
+
+		err := reconciler.recoverStickyFailedVMCreate(rctx, fmt.Errorf("task abc failed: not enough cores"))
+		require.Error(t, err)
+		assert.Empty(t, ntnxMachine.Annotations[VMCreationTaskIDAnnotation])
+		assert.Equal(t, existingRequestID, ntnxMachine.Annotations[VMCreationRequestIDAnnotation])
+		assert.Empty(t, ntnxMachine.Annotations[VMCreateRetryAfterAnnotation])
+		assert.Nil(t, ntnxMachine.Status.FailureReason)
+	})
 }
 
 func TestNutanixMachineReconciler_adoptVMAfterFailedCreate(t *testing.T) {
@@ -4174,13 +4205,21 @@ func TestNutanixMachineReconciler_adoptVMAfterFailedCreate(t *testing.T) {
 		mockConvergedClient.MockVMs.EXPECT().Get(gomock.Any(), vmUUID).Return(found, nil)
 
 		rctx := newCtx(mockConvergedClient.Client)
-		reconciler := &NutanixMachineReconciler{}
+		fakeClient := newGetOrCreateVMFakeClient(t, rctx.NutanixMachine)
+		reconciler := &NutanixMachineReconciler{Client: fakeClient}
 		vm, err := reconciler.adoptVMAfterFailedCreate(rctx, createErr, nil)
 		require.NoError(t, err)
 		require.NotNil(t, vm)
 		assert.Equal(t, vmUUID, ptr.Deref(vm.ExtId, ""))
 		assert.Equal(t, existingRequestID, rctx.NutanixMachine.Annotations[VMCreationRequestIDAnnotation])
 		assert.Empty(t, rctx.NutanixMachine.Annotations[VMCreateRetryAfterAnnotation])
+		assert.Equal(t, vmUUID, rctx.NutanixMachine.Status.VmUUID)
+		assert.Equal(t, fmt.Sprintf("nutanix://%s", vmUUID), rctx.NutanixMachine.Spec.ProviderID)
+
+		persisted := &infrav1.NutanixMachine{}
+		require.NoError(t, fakeClient.Get(rctx.Context, client.ObjectKeyFromObject(rctx.NutanixMachine), persisted))
+		assert.Equal(t, vmUUID, persisted.Status.VmUUID)
+		assert.Equal(t, fmt.Sprintf("nutanix://%s", vmUUID), persisted.Spec.ProviderID)
 
 		cond := v1beta1conditions.Get(rctx.NutanixMachine, infrav1.VMProvisionedCondition)
 		require.NotNil(t, cond)
@@ -4247,11 +4286,12 @@ func TestNutanixMachineReconciler_adoptVMAfterFailedCreate(t *testing.T) {
 			PrismMessage: []converged.PrismMessage{{Code: "VMM-30101", Message: "VM already exists"}},
 		}
 		rctx := newCtx(mockConvergedClient.Client)
-		reconciler := &NutanixMachineReconciler{}
+		reconciler := &NutanixMachineReconciler{Client: newGetOrCreateVMFakeClient(t, rctx.NutanixMachine)}
 		vm, err := reconciler.adoptVMAfterFailedCreate(rctx, acceptedErr, nil)
 		require.NoError(t, err)
 		require.NotNil(t, vm)
 		assert.Equal(t, vmUUID, ptr.Deref(vm.ExtId, ""))
+		assert.Equal(t, fmt.Sprintf("nutanix://%s", vmUUID), rctx.NutanixMachine.Spec.ProviderID)
 		cond := v1beta1conditions.Get(rctx.NutanixMachine, infrav1.VMProvisionedCondition)
 		require.NotNil(t, cond)
 		assert.Equal(t, corev1.ConditionTrue, cond.Status)
@@ -5918,7 +5958,12 @@ func Test_createAndWaitForVM(t *testing.T) {
 			assert.False(t, isVMCreationInProgress(err))
 			assert.Nil(t, vm)
 			assert.ErrorContains(t, err, tt.wantErrSubstr)
-			assert.Empty(t, ntnxMachine.Annotations[VMCreationTaskIDAnnotation])
+			if isPrismTaskFailed(err) {
+				// handleFailedVMCreate clears it once the failure is classified.
+				assert.NotEmpty(t, ntnxMachine.Annotations[VMCreationTaskIDAnnotation])
+			} else {
+				assert.Empty(t, ntnxMachine.Annotations[VMCreationTaskIDAnnotation])
+			}
 			if tt.wantFailure {
 				require.NotNil(t, ntnxMachine.Status.FailureReason)
 				assert.Equal(t, createErrorFailureReason, *ntnxMachine.Status.FailureReason)
@@ -6088,7 +6133,7 @@ func Test_pollPendingVMCreation(t *testing.T) {
 		assert.Nil(t, ntnxMachine.Status.FailureReason)
 	})
 
-	t.Run("failed returns prism task failure without failureReason and clears the annotation", func(t *testing.T) {
+	t.Run("failed returns prism task failure without failureReason and keeps the annotation", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
@@ -6114,7 +6159,7 @@ func Test_pollPendingVMCreation(t *testing.T) {
 		assert.False(t, isVMCreationInProgress(err))
 		assert.False(t, isVMCreationTaskNotFound(err))
 		assert.Nil(t, vm)
-		assert.Empty(t, ntnxMachine.Annotations[VMCreationTaskIDAnnotation])
+		assert.Equal(t, taskUUID, ntnxMachine.Annotations[VMCreationTaskIDAnnotation])
 		assert.Nil(t, ntnxMachine.Status.FailureReason)
 	})
 
@@ -9144,6 +9189,193 @@ func TestNutanixMachineReconciler_markClusterCategoryCreationFailed(t *testing.T
 		assert.Nil(t, findV1Beta1Condition(persisted.Status.Conditions, infrav1.ClusterCategoryCreatedCondition),
 			"skip decision must come from the uncached APIReader, so no False condition should be written")
 	})
+}
+
+func TestNutanixMachineReconciler_reconcileNormal_failedPendingCreateTask(t *testing.T) {
+	const (
+		vmName   = "test-vm"
+		taskUUID = "create-task-uuid"
+	)
+	ctx := context.Background()
+
+	newContext := func(mockConvergedClient *MockConvergedClientWrapper) *nctx.MachineContext {
+		ntnxMachine := &infrav1.NutanixMachine{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      vmName,
+				Namespace: "default",
+				Annotations: map[string]string{
+					VMCreationTaskIDAnnotation:    taskUUID,
+					VMCreationRequestIDAnnotation: "request-id",
+				},
+			},
+			Spec: infrav1.NutanixMachineSpec{
+				BootstrapRef: &corev1.ObjectReference{Kind: infrav1.NutanixMachineBootstrapRefKindSecret, Name: "bootstrap-secret", Namespace: "default"},
+			},
+		}
+		cluster := &capiv1beta2.Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
+			Status: capiv1beta2.ClusterStatus{
+				Initialization: capiv1beta2.ClusterInitializationStatus{InfrastructureProvisioned: ptr.To(true)},
+			},
+		}
+		return &nctx.MachineContext{
+			Context:         ctx,
+			Cluster:         cluster,
+			Machine:         &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: vmName, Namespace: "default"}},
+			NutanixMachine:  ntnxMachine,
+			NutanixCluster:  &infrav1.NutanixCluster{ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"}},
+			ConvergedClient: mockConvergedClient.Client,
+		}
+	}
+
+	setup := func(t *testing.T, ctrl *gomock.Controller) (*MockConvergedClientWrapper, *nctx.MachineContext, *NutanixMachineReconciler) {
+		t.Helper()
+		mockConvergedClient := NewMockConvergedClient(ctrl)
+		mockConvergedClient.MockDomainManager.EXPECT().GetPrismCentralVersion(ctx).Return("pc.7.5.0.5", nil)
+		rctx := newContext(mockConvergedClient)
+		return mockConvergedClient, rctx, &NutanixMachineReconciler{Client: newGetOrCreateVMFakeClient(t, rctx.NutanixMachine)}
+	}
+
+	t.Run("keeps the task id when a lookup fails before the failure is classified", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		mockConvergedClient := NewMockConvergedClient(ctrl)
+		mockConvergedClient.MockDomainManager.EXPECT().GetPrismCentralVersion(ctx).Return("", errors.New("prism unavailable"))
+		rctx := newContext(mockConvergedClient)
+		reconciler := &NutanixMachineReconciler{Client: newGetOrCreateVMFakeClient(t, rctx.NutanixMachine)}
+
+		mockConvergedClient.MockTasks.EXPECT().Get(ctx, taskUUID).Return(&prismModels.Task{
+			ExtId:         ptr.To(taskUUID),
+			Status:        ptr.To(prismModels.TASKSTATUS_FAILED),
+			ErrorMessages: []prismErrors.AppMessage{{Code: ptr.To("VMM-10000"), Message: ptr.To("internal error")}},
+		}, nil)
+		mockConvergedClient.MockTasks.EXPECT().List(gomock.Not(ctx), gomock.Any()).Return([]prismModels.Task{}, nil)
+
+		_, err := reconciler.reconcileNormal(rctx)
+		require.Error(t, err)
+		assert.Equal(t, taskUUID, rctx.NutanixMachine.Annotations[VMCreationTaskIDAnnotation])
+		assert.Equal(t, "request-id", rctx.NutanixMachine.Annotations[VMCreationRequestIDAnnotation])
+		assert.Empty(t, rctx.NutanixMachine.Annotations[VMCreateRetryAfterAnnotation])
+		assert.Nil(t, rctx.NutanixMachine.Status.FailureReason)
+	})
+
+	t.Run("terminal child VMM-34418 sets failureReason without CreateAsync or backoff", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		mockConvergedClient, rctx, reconciler := setup(t, ctrl)
+
+		mockConvergedClient.MockTasks.EXPECT().Get(ctx, taskUUID).Return(&prismModels.Task{
+			ExtId:         ptr.To(taskUUID),
+			Status:        ptr.To(prismModels.TASKSTATUS_FAILED),
+			ErrorMessages: []prismErrors.AppMessage{{Code: ptr.To("VMM-10011"), Message: ptr.To("retryable")}},
+		}, nil)
+		failedStatus := prismModels.TASKSTATUS_FAILED
+		gomock.InOrder(
+			mockConvergedClient.MockTasks.EXPECT().List(gomock.Not(ctx), gomock.Any()).Return([]prismModels.Task{{
+				ExtId:                ptr.To("child-place-vm"),
+				Status:               &failedStatus,
+				OperationDescription: ptr.To("Place VM"),
+				ErrorMessages:        []prismErrors.AppMessage{{Code: ptr.To("VMM-34418"), Message: ptr.To("no schedulable host")}},
+			}}, nil),
+			mockConvergedClient.MockTasks.EXPECT().List(gomock.Not(ctx), gomock.Any()).Return([]prismModels.Task{}, nil),
+		)
+
+		_, err := reconciler.reconcileNormal(rctx)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "no schedulable host")
+		require.NotNil(t, rctx.NutanixMachine.Status.FailureReason)
+		assert.Equal(t, createErrorFailureReason, *rctx.NutanixMachine.Status.FailureReason)
+		assert.Empty(t, rctx.NutanixMachine.Annotations[VMCreationTaskIDAnnotation])
+		assert.Empty(t, rctx.NutanixMachine.Annotations[VMCreateRetryAfterAnnotation])
+		assert.Empty(t, rctx.NutanixMachine.Annotations[VMCreateFailureCountAnnotation])
+		cond := v1beta1conditions.Get(rctx.NutanixMachine, infrav1.VMProvisionedCondition)
+		require.NotNil(t, cond)
+		assert.Equal(t, infrav1.VMProvisionedTaskFailed, cond.Reason)
+	})
+
+	t.Run("task-only VMM-10000 arms the sticky backoff without CreateAsync", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		mockConvergedClient, rctx, reconciler := setup(t, ctrl)
+
+		mockConvergedClient.MockTasks.EXPECT().Get(ctx, taskUUID).Return(&prismModels.Task{
+			ExtId:         ptr.To(taskUUID),
+			Status:        ptr.To(prismModels.TASKSTATUS_FAILED),
+			ErrorMessages: []prismErrors.AppMessage{{Code: ptr.To("VMM-10000"), Message: ptr.To("internal error")}},
+		}, nil)
+		mockConvergedClient.MockTasks.EXPECT().List(gomock.Not(ctx), gomock.Any()).Return([]prismModels.Task{}, nil)
+		// Post-failure lookup finds no VM.
+		mockConvergedClient.MockVMs.EXPECT().List(ctx, FilterMatcher{ContainsExtId: vmName}).Return([]vmmModels.Vm{}, nil)
+
+		result, err := reconciler.reconcileNormal(rctx)
+		require.NoError(t, err)
+		assert.Equal(t, failedVMCreateRetryAfter, result.RequeueAfter)
+		assert.Nil(t, rctx.NutanixMachine.Status.FailureReason)
+		assert.Empty(t, rctx.NutanixMachine.Annotations[VMCreationTaskIDAnnotation])
+		assert.Empty(t, rctx.NutanixMachine.Annotations[VMCreationRequestIDAnnotation])
+		assert.NotEmpty(t, rctx.NutanixMachine.Annotations[VMCreateRetryAfterAnnotation])
+		assert.Equal(t, "1", rctx.NutanixMachine.Annotations[VMCreateFailureCountAnnotation])
+	})
+}
+
+func TestNutanixMachineReconciler_getOrCreateVM_listedVMWithTerminalFailedTask(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := context.Background()
+	vmName := "test-vm"
+	vmUUID := "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+	taskUUID := "create-task-uuid"
+	testProjectExtID := "test-project-ext-id"
+
+	ntnxMachine := &infrav1.NutanixMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "test-machine",
+			Namespace:   "default",
+			Annotations: map[string]string{VMCreationTaskIDAnnotation: taskUUID},
+		},
+		Spec: infrav1.NutanixMachineSpec{ProviderID: "nutanix://test-cluster-m1"},
+	}
+
+	listedVM := vmmModels.NewVm()
+	listedVM.Name = ptr.To(vmName)
+	listedVM.ExtId = ptr.To(vmUUID)
+	listedVM.Project = vmmModels.NewProjectReference()
+	listedVM.Project.ExtId = &testProjectExtID
+
+	mockConvergedClient := NewMockConvergedClient(ctrl)
+	mockConvergedClient.MockVMs.EXPECT().List(ctx, FilterMatcher{ContainsExtId: vmName}).Return([]vmmModels.Vm{*listedVM}, nil)
+	mockConvergedClient.MockVMs.EXPECT().Get(ctx, vmUUID).Return(listedVM, nil)
+	mockConvergedClient.MockTasks.EXPECT().Get(ctx, taskUUID).Return(&prismModels.Task{
+		ExtId:         ptr.To(taskUUID),
+		Status:        ptr.To(prismModels.TASKSTATUS_FAILED),
+		ErrorMessages: []prismErrors.AppMessage{{Code: ptr.To("VMM-34418"), Message: ptr.To("no schedulable host")}},
+	}, nil)
+	mockConvergedClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{}, nil)
+
+	rctx := &nctx.MachineContext{
+		Context:         ctx,
+		Machine:         &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: vmName}},
+		NutanixMachine:  ntnxMachine,
+		NutanixCluster:  &infrav1.NutanixCluster{ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"}},
+		ConvergedClient: mockConvergedClient.Client,
+	}
+	fakeClient := newGetOrCreateVMFakeClient(t, ntnxMachine)
+	reconciler := &NutanixMachineReconciler{Client: fakeClient}
+
+	vm, err := reconciler.getOrCreateVM(rctx, &nctx.ProjectInfo{ExtID: &testProjectExtID, Name: ptr.To("test-project")}, nil)
+	require.Error(t, err)
+	assert.Nil(t, vm)
+	require.NotNil(t, ntnxMachine.Status.FailureReason)
+	assert.Equal(t, createErrorFailureReason, *ntnxMachine.Status.FailureReason)
+	// The listed VM is recorded so reconcileDelete removes it instead of skipping delete.
+	assert.Equal(t, vmUUID, ntnxMachine.Status.VmUUID)
+	assert.Equal(t, fmt.Sprintf("nutanix://%s", vmUUID), ntnxMachine.Spec.ProviderID)
+
+	persisted := &infrav1.NutanixMachine{}
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(ntnxMachine), persisted))
+	assert.Equal(t, vmUUID, persisted.Status.VmUUID)
+	assert.Equal(t, fmt.Sprintf("nutanix://%s", vmUUID), persisted.Spec.ProviderID)
 }
 
 // ctxWithRequestID matches a context that went through v4Converged.WithRequestID. The header
