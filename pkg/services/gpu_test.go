@@ -125,7 +125,7 @@ func TestGetGPU(t *testing.T) {
 	ctx := context.Background()
 	peUUID := "test-pe-uuid"
 
-	t.Run("should return error when no available GPUs found", func(t *testing.T) {
+	t.Run("should return terminal error when no matching GPUs exist on the PE", func(t *testing.T) {
 		// Create mock client
 		mockClientWrapper := NewMockConvergedClient(ctrl)
 
@@ -146,8 +146,101 @@ func TestGetGPU(t *testing.T) {
 
 		_, err := GetGPU(ctx, mockClientWrapper.Client, peUUID, gpu, "")
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "no available GPUs found")
+		assert.Contains(t, err.Error(), "no GPUs matching")
 		assert.True(t, IsTerminalError(err))
+		assert.False(t, IsNoAvailableGPUs(err))
+	})
+
+	t.Run("should return retriable error when matching GPUs exist but all are in use", func(t *testing.T) {
+		mockClientWrapper := NewMockConvergedClient(ctrl)
+
+		gpu := infrav1.NutanixGPU{
+			Type: infrav1.NutanixGPUIdentifierName,
+			Name: ptr.To("busy-gpu"),
+		}
+
+		physicalGPUInUse := clusterModels.PhysicalGpuProfile{
+			PhysicalGpuConfig: &clusterModels.PhysicalGpuConfig{
+				DeviceName: ptr.To("busy-gpu"),
+				DeviceId:   ptr.To(int64(123)),
+				IsInUse:    ptr.To(true),
+				Mode:       clusterModels.GPUMODE_USED_FOR_PASSTHROUGH.Ref(),
+				VendorName: ptr.To("kNvidia"),
+			},
+		}
+
+		mockClientWrapper.MockClusters.EXPECT().
+			ListClusterPhysicalGPUs(ctx, peUUID, gomock.Any()).
+			Return([]clusterModels.PhysicalGpuProfile{physicalGPUInUse}, nil)
+		mockClientWrapper.MockClusters.EXPECT().
+			ListClusterVirtualGPUs(ctx, peUUID, gomock.Any()).
+			Return([]clusterModels.VirtualGpuProfile{}, nil)
+
+		_, err := GetGPU(ctx, mockClientWrapper.Client, peUUID, gpu, "")
+		assert.Error(t, err)
+		assert.True(t, IsNoAvailableGPUs(err))
+		assert.False(t, IsTerminalError(err))
+		assert.Contains(t, err.Error(), "busy-gpu")
+	})
+
+	t.Run("should return terminal error when matching GPUs are unusable but not in use", func(t *testing.T) {
+		mockClientWrapper := NewMockConvergedClient(ctrl)
+
+		gpu := infrav1.NutanixGPU{
+			Type: infrav1.NutanixGPUIdentifierName,
+			Name: ptr.To("broken-gpu"),
+		}
+
+		// Missing vendorName: never assignable, and not something a release will fix.
+		physicalGPUMalformed := clusterModels.PhysicalGpuProfile{
+			PhysicalGpuConfig: &clusterModels.PhysicalGpuConfig{
+				DeviceName: ptr.To("broken-gpu"),
+				DeviceId:   ptr.To(int64(123)),
+				IsInUse:    ptr.To(false),
+			},
+		}
+
+		mockClientWrapper.MockClusters.EXPECT().
+			ListClusterPhysicalGPUs(ctx, peUUID, gomock.Any()).
+			Return([]clusterModels.PhysicalGpuProfile{physicalGPUMalformed}, nil)
+		mockClientWrapper.MockClusters.EXPECT().
+			ListClusterVirtualGPUs(ctx, peUUID, gomock.Any()).
+			Return([]clusterModels.VirtualGpuProfile{}, nil)
+
+		_, err := GetGPU(ctx, mockClientWrapper.Client, peUUID, gpu, "")
+		assert.Error(t, err)
+		assert.True(t, IsTerminalError(err))
+		assert.False(t, IsNoAvailableGPUs(err))
+	})
+
+	t.Run("should return terminal error when matching in-use GPUs are malformed", func(t *testing.T) {
+		mockClientWrapper := NewMockConvergedClient(ctrl)
+
+		gpu := infrav1.NutanixGPU{
+			Type: infrav1.NutanixGPUIdentifierName,
+			Name: ptr.To("broken-busy-gpu"),
+		}
+
+		// IsInUse=true but missing vendorName must not count as waitable capacity.
+		physicalGPUMalformedInUse := clusterModels.PhysicalGpuProfile{
+			PhysicalGpuConfig: &clusterModels.PhysicalGpuConfig{
+				DeviceName: ptr.To("broken-busy-gpu"),
+				DeviceId:   ptr.To(int64(123)),
+				IsInUse:    ptr.To(true),
+			},
+		}
+
+		mockClientWrapper.MockClusters.EXPECT().
+			ListClusterPhysicalGPUs(ctx, peUUID, gomock.Any()).
+			Return([]clusterModels.PhysicalGpuProfile{physicalGPUMalformedInUse}, nil)
+		mockClientWrapper.MockClusters.EXPECT().
+			ListClusterVirtualGPUs(ctx, peUUID, gomock.Any()).
+			Return([]clusterModels.VirtualGpuProfile{}, nil)
+
+		_, err := GetGPU(ctx, mockClientWrapper.Client, peUUID, gpu, "")
+		assert.Error(t, err)
+		assert.True(t, IsTerminalError(err))
+		assert.False(t, IsNoAvailableGPUs(err))
 	})
 
 	t.Run("should error when profile used on PC below 7.6", func(t *testing.T) {

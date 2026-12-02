@@ -69,6 +69,11 @@ func Test_isRetryableAPIError(t *testing.T) {
 			expected: false,
 		},
 		{
+			name:     "no available GPUs is retryable",
+			err:      fmt.Errorf("failed to get GPU list: %w", services.ErrNoAvailableGPUs),
+			expected: true,
+		},
+		{
 			name:     "unclassified APIError (Kind nil) is not retryable",
 			err:      &converged.APIError{Kind: nil, Cause: errors.New("400 Bad Request")},
 			expected: false,
