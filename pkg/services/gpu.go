@@ -54,21 +54,41 @@ func GetGPUList(ctx context.Context, client *v4Converged.Client, gpus []infrav1.
 //
 // Otherwise the legacy device-name / device-ID lookup is used: CAPX lists the matching
 // GPUs on the Prism Element, skips any already in use, and selects one at random.
+//
+// Error classes for the legacy path:
+//   - at least one matching GPU is in use and none are free → ErrNoAvailableGPUs (retriable)
+//   - otherwise, no assignable GPU matches the requested name/deviceID → terminal (CreateError)
 func GetGPU(ctx context.Context, client *v4Converged.Client, peUUID string, gpu infrav1.NutanixGPU, pcVersion string) (*vmmconfig.Gpu, error) {
 	if gpu.Type == infrav1.NutanixGPUIdentifierProfile {
 		return getGPUFromProfile(ctx, client, peUUID, gpu, pcVersion)
 	}
 
-	allUnusedGPUs, err := GetGPUsForPE(ctx, client, peUUID, gpu)
+	unusedGPUs, inUseCount, err := listMatchingGPUsForPE(ctx, client, peUUID, gpu)
 	if err != nil {
 		return nil, err
 	}
-	if len(allUnusedGPUs) == 0 {
-		return nil, &terminalError{message: fmt.Sprintf("no available GPUs found in Prism Element cluster with UUID %s", peUUID)}
+	if len(unusedGPUs) == 0 {
+		if inUseCount > 0 {
+			return nil, fmt.Errorf("%w matching %s in Prism Element cluster with UUID %s",
+				ErrNoAvailableGPUs, gpuDisplay(gpu), peUUID)
+		}
+		return nil, NewTerminalError(fmt.Sprintf(
+			"no GPUs matching %s found in Prism Element cluster with UUID %s", gpuDisplay(gpu), peUUID))
 	}
 
-	randomIndex := rand.Intn(len(allUnusedGPUs))
-	return allUnusedGPUs[randomIndex], nil
+	randomIndex := rand.Intn(len(unusedGPUs))
+	return unusedGPUs[randomIndex], nil
+}
+
+func gpuDisplay(gpu infrav1.NutanixGPU) string {
+	switch {
+	case gpu.Name != nil:
+		return fmt.Sprintf("name %q", *gpu.Name)
+	case gpu.DeviceID != nil:
+		return fmt.Sprintf("deviceID %d", *gpu.DeviceID)
+	default:
+		return string(gpu.Type)
+	}
 }
 
 // getGPUFromProfile resolves a GPU identified by an AHV GPU profile name or UUID. Profile-based
@@ -139,10 +159,22 @@ func getGPUFromProfile(ctx context.Context, client *v4Converged.Client, peUUID s
 	return vmGpu, nil
 }
 
+// GetGPUsForPE returns unused GPUs on the Prism Element that match the requested
+// name or device ID. Prefer GetGPU for create-path error classification.
 func GetGPUsForPE(ctx context.Context, client *v4Converged.Client, peUUID string, gpu infrav1.NutanixGPU) ([]*vmmconfig.Gpu, error) {
+	unused, _, err := listMatchingGPUsForPE(ctx, client, peUUID, gpu)
+	return unused, err
+}
+
+// listMatchingGPUsForPE lists GPUs on the PE that match the requested name/deviceID.
+// unused contains assignable GPUs; inUseCount counts assignable matches that are
+// currently in use. Malformed matches (missing deviceId/vendorName, or out-of-range
+// deviceId) are in neither bucket: they can never become assignable, even if free.
+func listMatchingGPUsForPE(ctx context.Context, client *v4Converged.Client, peUUID string, gpu infrav1.NutanixGPU) ([]*vmmconfig.Gpu, int, error) {
 	log := ctrl.LoggerFrom(ctx)
 	var filter string
-	var gpus []*vmmconfig.Gpu
+	var unused []*vmmconfig.Gpu
+	inUseCount := 0
 
 	if gpu.DeviceID != nil {
 		filter = fmt.Sprintf("physicalGpuConfig/deviceId eq %d", *gpu.DeviceID)
@@ -152,7 +184,7 @@ func GetGPUsForPE(ctx context.Context, client *v4Converged.Client, peUUID string
 
 	physicalGPUs, err := client.Clusters.ListClusterPhysicalGPUs(ctx, peUUID, converged.WithFilter(filter))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for _, physicalGPU := range physicalGPUs {
 		cfg := physicalGPU.PhysicalGpuConfig
@@ -160,12 +192,19 @@ func GetGPUsForPE(ctx context.Context, client *v4Converged.Client, peUUID string
 			log.V(1).Info("skipping physical GPU with nil PhysicalGpuConfig")
 			continue
 		}
+		if !gpuConfigAssignable(log, "physical", cfg.DeviceId, cfg.VendorName) {
+			continue
+		}
+		if ptr.Deref(cfg.IsInUse, false) {
+			inUseCount++
+			continue
+		}
 		mode := vmmconfig.GPUMODE_PASSTHROUGH_COMPUTE.Ref()
 		if cfg.Type != nil && *cfg.Type == clusterModels.GPUTYPE_PASSTHROUGH_GRAPHICS {
 			mode = vmmconfig.GPUMODE_PASSTHROUGH_GRAPHICS.Ref()
 		}
 		if vmGpu := gpuConfigToVMGpu(log, "physical", cfg.DeviceName, cfg.DeviceId, cfg.VendorName, cfg.IsInUse, mode); vmGpu != nil {
-			gpus = append(gpus, vmGpu)
+			unused = append(unused, vmGpu)
 		}
 	}
 
@@ -177,7 +216,7 @@ func GetGPUsForPE(ctx context.Context, client *v4Converged.Client, peUUID string
 
 	virtualGPUs, err := client.Clusters.ListClusterVirtualGPUs(ctx, peUUID, converged.WithFilter(filter))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for _, virtualGPU := range virtualGPUs {
 		cfg := virtualGPU.VirtualGpuConfig
@@ -185,28 +224,43 @@ func GetGPUsForPE(ctx context.Context, client *v4Converged.Client, peUUID string
 			log.V(1).Info("skipping virtual GPU with nil VirtualGpuConfig")
 			continue
 		}
+		if !gpuConfigAssignable(log, "virtual", cfg.DeviceId, cfg.VendorName) {
+			continue
+		}
+		if ptr.Deref(cfg.IsInUse, false) {
+			inUseCount++
+			continue
+		}
 		if vmGpu := gpuConfigToVMGpu(log, "virtual", cfg.DeviceName, cfg.DeviceId, cfg.VendorName, cfg.IsInUse, vmmconfig.GPUMODE_VIRTUAL.Ref()); vmGpu != nil {
-			gpus = append(gpus, vmGpu)
+			unused = append(unused, vmGpu)
 		}
 	}
-	return gpus, nil
+	return unused, inUseCount, nil
+}
+
+// gpuConfigAssignable reports whether a PE GPU config has the fields CAPX needs to
+// attach it to a VM. Malformed configs are never waitable capacity.
+func gpuConfigAssignable(log logr.Logger, kind string, deviceID *int64, vendorName *string) bool {
+	if deviceID == nil || vendorName == nil {
+		log.V(1).Info(fmt.Sprintf("skipping %s GPU missing deviceId or vendorName", kind))
+		return false
+	}
+	if int64(int(*deviceID)) != *deviceID {
+		log.V(1).Info(fmt.Sprintf("skipping %s GPU with deviceId %d outside platform int range", kind, *deviceID))
+		return false
+	}
+	return true
 }
 
 // gpuConfigToVMGpu builds a *vmmconfig.Gpu from the common fields of a physical
 // or virtual GPU config returned by Prism Central. It returns nil (and logs the
-// reason) when the GPU should be skipped: it is already in use, is missing a
-// deviceId/vendorName, or has a deviceId that does not fit the platform int.
-// kind is used only for log messages ("physical" / "virtual").
+// reason) when the GPU should be skipped: it is already in use, or its identity
+// fields are not assignable. kind is used only for log messages ("physical" / "virtual").
 func gpuConfigToVMGpu(log logr.Logger, kind string, deviceName *string, deviceID *int64, vendorName *string, isInUse *bool, mode *vmmconfig.GpuMode) *vmmconfig.Gpu {
 	if isInUse != nil && *isInUse {
 		return nil
 	}
-	if deviceID == nil || vendorName == nil {
-		log.V(1).Info(fmt.Sprintf("skipping %s GPU missing deviceId or vendorName", kind))
-		return nil
-	}
-	if int64(int(*deviceID)) != *deviceID {
-		log.V(1).Info(fmt.Sprintf("skipping %s GPU with deviceId %d outside platform int range", kind, *deviceID))
+	if !gpuConfigAssignable(log, kind, deviceID, vendorName) {
 		return nil
 	}
 

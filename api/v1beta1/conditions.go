@@ -115,6 +115,10 @@ const (
 
 	VMProvisionedTaskFailed = "FailedVMTask"
 
+	// NoAvailableGPUs indicates matching GPUs exist on the Prism Element but none
+	// are currently unused. This is transient: CAPX should requeue until a GPU frees.
+	NoAvailableGPUs = "NoAvailableGPUs"
+
 	// VMAddressesAssignedCondition shows the status of the process of assigning the VM addresses
 	VMAddressesAssignedCondition capiv1beta1.ConditionType = "VMAddressesAssigned"
 

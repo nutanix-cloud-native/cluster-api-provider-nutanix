@@ -876,10 +876,15 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 				log.Info(fmt.Sprintf("VM %s creation is still in progress; requeueing.", rctx.Machine.Name))
 				return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
 			}
-			log.Error(err, fmt.Sprintf("Failed to create VM %s.", rctx.Machine.Name))
 			if requeueAfter, ok := requeueAfterFromError(err); ok {
+				if services.IsNoAvailableGPUs(err) {
+					log.Info(fmt.Sprintf("Waiting for a free GPU to create VM %s: %v", rctx.Machine.Name, err))
+				} else {
+					log.Error(err, fmt.Sprintf("Failed to create VM %s.", rctx.Machine.Name))
+				}
 				return reconcile.Result{RequeueAfter: requeueAfter}, nil
 			}
+			log.Error(err, fmt.Sprintf("Failed to create VM %s.", rctx.Machine.Name))
 			return reconcile.Result{}, err
 		}
 	}
@@ -2546,14 +2551,17 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		return nil, errorMsg
 	}
 
-	// Get GPU list
+	// Get GPU list. Skip listing while a prior "no available GPUs" backoff is active
+	// so CAPX does not hammer PE GPU list APIs on every reconcile.
+	if err := errIfGPUWaitBackoffActive(rctx); err != nil {
+		return nil, err
+	}
 	gpus, err := services.GetGPUList(ctx, convergedClient, rctx.NutanixMachine.Spec.GPUs, peUUID, rctx.PCVersion)
 	if err != nil {
-		errorMsg := fmt.Errorf("failed to get the GPU list to create the VM %s: %w", vmName, err)
-		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		}
-		return nil, errorMsg
+		return nil, r.handleGPUListError(rctx, vmName, err)
+	}
+	if clearErr := r.clearGPUWaitAnnotations(rctx); clearErr != nil {
+		return nil, fmt.Errorf("failed to clear GPU wait annotations after resolving GPUs for VM %s: %w", vmName, clearErr)
 	}
 	vm.Gpus = gpus
 
@@ -2625,6 +2633,142 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 
 	markVMProvisioned(rctx)
 	return vm, nil
+}
+
+// handleGPUListError wraps a GetGPUList failure for the create path.
+//
+// When matching GPUs are all in use, CAPX arms a durable wait (same shape as the
+// sticky create backoff from #818): attempts below maxGPUWaitAttempts leave
+// failureReason unset, set VMProvisioned=False/NoAvailableGPUs, and return a
+// delayed reconcile error. The final attempt sets CreateError so MHC cannot
+// recreate forever against the same shortage.
+func (r *NutanixMachineReconciler) handleGPUListError(rctx *nctx.MachineContext, vmName string, err error) error {
+	errorMsg := fmt.Errorf("failed to get the GPU list to create the VM %s: %w", vmName, err)
+	if services.IsNoAvailableGPUs(err) {
+		return r.recoverNoAvailableGPUs(rctx, errorMsg)
+	}
+	if clearErr := r.clearGPUWaitAnnotations(rctx); clearErr != nil {
+		ctrl.LoggerFrom(rctx.Context).Error(clearErr, "failed to clear GPU wait annotations after non-wait GPU list error")
+	}
+	if !isRetryableAPIError(err) {
+		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+	}
+	return errorMsg
+}
+
+// recoverNoAvailableGPUs arms a durable GPU-wait backoff after matching GPUs are
+// all in use. The fourth observation sets failureReason and does not schedule
+// another wait.
+func (r *NutanixMachineReconciler) recoverNoAvailableGPUs(rctx *nctx.MachineContext, gpuErr error) error {
+	log := ctrl.LoggerFrom(rctx.Context)
+	failureCount := gpuWaitFailureCount(rctx.NutanixMachine) + 1
+
+	if failureCount >= maxGPUWaitAttempts {
+		if persistErr := r.persistGPUWaitBackoff(rctx, nil, failureCount); persistErr != nil {
+			return fmt.Errorf("failed to persist GPU wait failure count: %w (gpu error: %v)", persistErr, gpuErr)
+		}
+		terminalErr := fmt.Errorf("no available GPUs after %d attempts; not retrying: %w", failureCount, gpuErr)
+		setNoAvailableGPUsCondition(rctx, failureCount, 0, terminalErr)
+		rctx.SetFailureStatus(createErrorFailureReason, terminalErr)
+		log.Info("GPU wait exhausted retries; set failureReason",
+			"attempts", failureCount,
+			"failureReason", createErrorFailureReason)
+		return terminalErr
+	}
+
+	retryAt := nowFunc().Add(gpuWaitRetryAfter)
+	if persistErr := r.persistGPUWaitBackoff(rctx, &retryAt, failureCount); persistErr != nil {
+		return fmt.Errorf("failed to persist GPU wait backoff: %w (gpu error: %v)", persistErr, gpuErr)
+	}
+	setNoAvailableGPUsCondition(rctx, failureCount, gpuWaitRetryAfter, gpuErr)
+	log.Info("Armed GPU wait backoff after no available GPUs; will retry",
+		"attempt", failureCount,
+		"maxAttempts", maxGPUWaitAttempts,
+		"retryAfter", gpuWaitRetryAfter.String(),
+		"retryAt", retryAt.UTC().Format(time.RFC3339))
+	return &delayedReconcileError{after: gpuWaitRetryAfter, err: gpuErr}
+}
+
+func setNoAvailableGPUsCondition(rctx *nctx.MachineContext, attempt int, retryAfter time.Duration, gpuErr error) {
+	var msg string
+	if attempt >= maxGPUWaitAttempts {
+		msg = fmt.Sprintf("no available GPUs after %d attempts; not retrying: %v", attempt, gpuErr)
+	} else {
+		msg = fmt.Sprintf("no available GPUs (attempt %d/%d); will retry after %s: %v", attempt, maxGPUWaitAttempts, retryAfter, gpuErr)
+	}
+	v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.NoAvailableGPUs, capiv1beta1.ConditionSeverityWarning, "%s", msg)
+	v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+		Type:    string(infrav1.VMProvisionedCondition),
+		Status:  metav1.ConditionFalse,
+		Reason:  infrav1.NoAvailableGPUs,
+		Message: msg,
+	})
+}
+
+// persistGPUWaitBackoff records a "no available GPUs" observation. retryAt nil
+// means retries are exhausted (clear retry-after, keep the count).
+func (r *NutanixMachineReconciler) persistGPUWaitBackoff(rctx *nctx.MachineContext, retryAt *time.Time, failureCount int) error {
+	patched := rctx.NutanixMachine.DeepCopy()
+	if patched.Annotations == nil {
+		patched.Annotations = map[string]string{}
+	}
+	patched.Annotations[GPUWaitFailureCountAnnotation] = strconv.Itoa(failureCount)
+	if retryAt != nil {
+		patched.Annotations[GPUWaitRetryAfterAnnotation] = retryAt.UTC().Format(time.RFC3339)
+	} else {
+		delete(patched.Annotations, GPUWaitRetryAfterAnnotation)
+	}
+
+	if err := r.Patch(rctx.Context, patched, client.MergeFrom(rctx.NutanixMachine)); err != nil {
+		return err
+	}
+
+	if rctx.NutanixMachine.Annotations == nil {
+		rctx.NutanixMachine.Annotations = map[string]string{}
+	}
+	rctx.NutanixMachine.Annotations[GPUWaitFailureCountAnnotation] = strconv.Itoa(failureCount)
+	if retryAt != nil {
+		rctx.NutanixMachine.Annotations[GPUWaitRetryAfterAnnotation] = retryAt.UTC().Format(time.RFC3339)
+	} else {
+		delete(rctx.NutanixMachine.Annotations, GPUWaitRetryAfterAnnotation)
+	}
+	return nil
+}
+
+// clearGPUWaitAnnotations removes GPU wait backoff/count after GPUs resolve or a
+// non-wait GPU list failure replaces the wait path.
+func (r *NutanixMachineReconciler) clearGPUWaitAnnotations(rctx *nctx.MachineContext) error {
+	if rctx.NutanixMachine.Annotations[GPUWaitRetryAfterAnnotation] == "" &&
+		rctx.NutanixMachine.Annotations[GPUWaitFailureCountAnnotation] == "" {
+		return nil
+	}
+
+	patched := rctx.NutanixMachine.DeepCopy()
+	delete(patched.Annotations, GPUWaitRetryAfterAnnotation)
+	delete(patched.Annotations, GPUWaitFailureCountAnnotation)
+	if err := r.Patch(rctx.Context, patched, client.MergeFrom(rctx.NutanixMachine)); err != nil {
+		return err
+	}
+	delete(rctx.NutanixMachine.Annotations, GPUWaitRetryAfterAnnotation)
+	delete(rctx.NutanixMachine.Annotations, GPUWaitFailureCountAnnotation)
+	return nil
+}
+
+// errIfGPUWaitBackoffActive returns a delayed reconcile error when a previous
+// "no available GPUs" observation is still within its backoff window.
+func errIfGPUWaitBackoffActive(rctx *nctx.MachineContext) error {
+	remaining, ok := remainingGPUWaitBackoff(rctx.NutanixMachine, nowFunc())
+	if !ok {
+		return nil
+	}
+	log := ctrl.LoggerFrom(rctx.Context)
+	log.Info("GPU wait backoff in effect; skipping PE GPU list",
+		"remaining", remaining.String(),
+		"retryAt", rctx.NutanixMachine.Annotations[GPUWaitRetryAfterAnnotation])
+	return &delayedReconcileError{
+		after: remaining,
+		err:   fmt.Errorf("%w: waiting %s before retrying GPU list", services.ErrNoAvailableGPUs, remaining.Round(time.Second)),
+	}
 }
 
 func markVMProvisioned(rctx *nctx.MachineContext) {
