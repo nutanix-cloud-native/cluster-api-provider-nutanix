@@ -68,6 +68,16 @@ const (
 	// config all look the same, and capacity errors can become retryable.
 	maxFailedVMCreateAttempts = 4
 
+	// gpuWaitRetryAfter is how long CAPX waits between "matching GPUs are all in
+	// use" observations before listing PE GPUs again. Durable annotation backoff
+	// avoids hammering ListClusterPhysicalGPUs/ListClusterVirtualGPUs on every
+	// reconcile while still failing closed after maxGPUWaitAttempts.
+	gpuWaitRetryAfter = 5 * time.Minute
+
+	// maxGPUWaitAttempts is how many times CAPX tolerates "no available GPUs"
+	// before setting failureReason. Attempts 1..max-1 wait gpuWaitRetryAfter.
+	maxGPUWaitAttempts = 4
+
 	ImageStateDeletePending    = "DELETE_PENDING"
 	ImageStateDeleteInProgress = "DELETE_IN_PROGRESS"
 
@@ -108,6 +118,16 @@ const (
 	// again. It lives in an annotation, not status, for the same clusterctl-move reason as
 	// VMCreationTaskIDAnnotation.
 	VMDeletionTaskIDAnnotation = "capx.nutanix.com/vm-deletion-task-id"
+
+	// GPUWaitRetryAfterAnnotation is an RFC3339 timestamp. While it is in the future,
+	// CAPX must not re-list PE GPUs for this Machine. Durable across reconcile re-entry
+	// and controller restarts; RequeueAfter alone is not.
+	GPUWaitRetryAfterAnnotation = "capx.nutanix.com/gpu-wait-retry-after"
+
+	// GPUWaitFailureCountAnnotation counts "matching GPUs all in use" observations.
+	// It survives the retry-after window so a later shortage can become terminal.
+	// Cleared once GetGPUList succeeds or the Machine fails closed.
+	GPUWaitFailureCountAnnotation = "capx.nutanix.com/gpu-wait-failure-count"
 
 	metroFailureDomainPrefix         = "NutanixMetro/"
 	metroSiteFailureDomainPrefix     = "NutanixMetroSite/"
@@ -250,6 +270,45 @@ func vmCreateFailureCount(nm *infrav1.NutanixMachine) int {
 		return 0
 	}
 	raw := nm.Annotations[VMCreateFailureCountAnnotation]
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// remainingGPUWaitBackoff returns how long CAPX must wait before listing PE GPUs
+// again after a "no available GPUs" observation. ok is false when there is no
+// backoff, the annotation is expired, or it is unparseable (fail open).
+func remainingGPUWaitBackoff(nm *infrav1.NutanixMachine, now time.Time) (time.Duration, bool) {
+	if nm == nil || nm.Annotations == nil {
+		return 0, false
+	}
+	raw := nm.Annotations[GPUWaitRetryAfterAnnotation]
+	if raw == "" {
+		return 0, false
+	}
+	retryAt, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return 0, false
+	}
+	remaining := retryAt.Sub(now)
+	if remaining <= 0 {
+		return 0, false
+	}
+	return remaining, true
+}
+
+// gpuWaitFailureCount returns the persisted count of "no available GPUs"
+// observations. Missing or unparseable values count as zero.
+func gpuWaitFailureCount(nm *infrav1.NutanixMachine) int {
+	if nm == nil || nm.Annotations == nil {
+		return 0
+	}
+	raw := nm.Annotations[GPUWaitFailureCountAnnotation]
 	if raw == "" {
 		return 0
 	}

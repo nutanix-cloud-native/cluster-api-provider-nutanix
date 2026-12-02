@@ -69,6 +69,7 @@ import (
 	mockk8sclient "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/mocks/k8sclient"
 	mocknutanixv3 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/mocks/nutanix"
 	nctx "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/context"
+	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/services"
 )
 
 func TestNutanixMachineReconciler(t *testing.T) {
@@ -5332,6 +5333,167 @@ func TestNutanixMachineReconciler_getOrCreateVM(t *testing.T) {
 		assert.Nil(t, vm)
 		assert.Nil(t, ntnxMachine.Status.FailureReason)
 		assert.Nil(t, ntnxMachine.Status.FailureMessage)
+	})
+}
+
+func Test_handleGPUListError(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	oldNow := nowFunc
+	nowFunc = func() time.Time { return fixedNow }
+	t.Cleanup(func() { nowFunc = oldNow })
+
+	newStored := func(annotations map[string]string) *infrav1.NutanixMachine {
+		return &infrav1.NutanixMachine{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "test-machine",
+				Namespace:   "default",
+				Annotations: annotations,
+			},
+		}
+	}
+
+	t.Run("no available GPUs arms durable backoff and leaves failureReason unset", func(t *testing.T) {
+		ctx := context.Background()
+		stored := newStored(nil)
+		scheme := runtime.NewScheme()
+		require.NoError(t, infrav1.AddToScheme(scheme))
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).Build()
+
+		live := stored.DeepCopy()
+		reconciler := &NutanixMachineReconciler{Client: fakeClient}
+		rctx := &nctx.MachineContext{Context: ctx, NutanixMachine: live}
+		gpuErr := fmt.Errorf("%w matching name \"busy-gpu\"", services.ErrNoAvailableGPUs)
+
+		err := reconciler.handleGPUListError(rctx, "test-vm", gpuErr)
+
+		require.Error(t, err)
+		assert.True(t, services.IsNoAvailableGPUs(err))
+		after, ok := requeueAfterFromError(err)
+		assert.True(t, ok)
+		assert.Equal(t, gpuWaitRetryAfter, after)
+		assert.Nil(t, live.Status.FailureReason)
+		assert.Nil(t, live.Status.FailureMessage)
+		assert.Equal(t, "1", live.Annotations[GPUWaitFailureCountAnnotation])
+		assert.Equal(t, fixedNow.Add(gpuWaitRetryAfter).UTC().Format(time.RFC3339), live.Annotations[GPUWaitRetryAfterAnnotation])
+		cond := v1beta1conditions.Get(live, infrav1.VMProvisionedCondition)
+		require.NotNil(t, cond)
+		assert.Equal(t, corev1.ConditionFalse, cond.Status)
+		assert.Equal(t, infrav1.NoAvailableGPUs, cond.Reason)
+		assert.Equal(t, capiv1beta1.ConditionSeverityWarning, cond.Severity)
+		assert.Contains(t, cond.Message, "attempt 1/4")
+
+		persisted := &infrav1.NutanixMachine{}
+		require.NoError(t, fakeClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: "test-machine"}, persisted))
+		assert.Equal(t, "1", persisted.Annotations[GPUWaitFailureCountAnnotation])
+		assert.Equal(t, fixedNow.Add(gpuWaitRetryAfter).UTC().Format(time.RFC3339), persisted.Annotations[GPUWaitRetryAfterAnnotation])
+	})
+
+	t.Run("exhausted GPU wait sets failureReason", func(t *testing.T) {
+		ctx := context.Background()
+		stored := newStored(map[string]string{
+			GPUWaitFailureCountAnnotation: strconv.Itoa(maxGPUWaitAttempts - 1),
+		})
+		scheme := runtime.NewScheme()
+		require.NoError(t, infrav1.AddToScheme(scheme))
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).Build()
+
+		live := stored.DeepCopy()
+		reconciler := &NutanixMachineReconciler{Client: fakeClient}
+		rctx := &nctx.MachineContext{Context: ctx, NutanixMachine: live}
+
+		err := reconciler.handleGPUListError(rctx, "test-vm", services.ErrNoAvailableGPUs)
+
+		require.Error(t, err)
+		_, ok := requeueAfterFromError(err)
+		assert.False(t, ok)
+		require.NotNil(t, live.Status.FailureReason)
+		assert.Equal(t, createErrorFailureReason, *live.Status.FailureReason)
+		assert.Equal(t, strconv.Itoa(maxGPUWaitAttempts), live.Annotations[GPUWaitFailureCountAnnotation])
+		assert.Empty(t, live.Annotations[GPUWaitRetryAfterAnnotation])
+		cond := v1beta1conditions.Get(live, infrav1.VMProvisionedCondition)
+		require.NotNil(t, cond)
+		assert.Equal(t, infrav1.NoAvailableGPUs, cond.Reason)
+		assert.Contains(t, cond.Message, "not retrying")
+	})
+
+	t.Run("terminal GPU error sets failureReason and clears wait annotations", func(t *testing.T) {
+		ctx := context.Background()
+		stored := newStored(map[string]string{
+			GPUWaitFailureCountAnnotation: "2",
+			GPUWaitRetryAfterAnnotation:   fixedNow.Add(time.Hour).Format(time.RFC3339),
+		})
+		scheme := runtime.NewScheme()
+		require.NoError(t, infrav1.AddToScheme(scheme))
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).Build()
+
+		live := stored.DeepCopy()
+		reconciler := &NutanixMachineReconciler{Client: fakeClient}
+		rctx := &nctx.MachineContext{Context: ctx, NutanixMachine: live}
+
+		err := reconciler.handleGPUListError(rctx, "test-vm", services.NewTerminalError("no GPUs matching name \"missing\""))
+
+		require.Error(t, err)
+		require.NotNil(t, live.Status.FailureReason)
+		assert.Equal(t, createErrorFailureReason, *live.Status.FailureReason)
+		assert.Empty(t, live.Annotations[GPUWaitFailureCountAnnotation])
+		assert.Empty(t, live.Annotations[GPUWaitRetryAfterAnnotation])
+	})
+
+	t.Run("transient API error leaves failureReason unset", func(t *testing.T) {
+		ctx := context.Background()
+		stored := newStored(nil)
+		scheme := runtime.NewScheme()
+		require.NoError(t, infrav1.AddToScheme(scheme))
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).Build()
+
+		live := stored.DeepCopy()
+		reconciler := &NutanixMachineReconciler{Client: fakeClient}
+		rctx := &nctx.MachineContext{Context: ctx, NutanixMachine: live}
+
+		err := reconciler.handleGPUListError(rctx, "test-vm", errors.New("timeout awaiting headers"))
+
+		require.Error(t, err)
+		assert.Nil(t, live.Status.FailureReason)
+	})
+}
+
+func Test_errIfGPUWaitBackoffActive(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	oldNow := nowFunc
+	nowFunc = func() time.Time { return fixedNow }
+	t.Cleanup(func() { nowFunc = oldNow })
+
+	t.Run("returns delayed error while backoff is active", func(t *testing.T) {
+		rctx := &nctx.MachineContext{
+			Context: context.Background(),
+			NutanixMachine: &infrav1.NutanixMachine{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						GPUWaitRetryAfterAnnotation: fixedNow.Add(2 * time.Minute).Format(time.RFC3339),
+					},
+				},
+			},
+		}
+		err := errIfGPUWaitBackoffActive(rctx)
+		require.Error(t, err)
+		assert.True(t, services.IsNoAvailableGPUs(err))
+		after, ok := requeueAfterFromError(err)
+		assert.True(t, ok)
+		assert.Equal(t, 2*time.Minute, after)
+	})
+
+	t.Run("is a no-op when backoff expired", func(t *testing.T) {
+		rctx := &nctx.MachineContext{
+			Context: context.Background(),
+			NutanixMachine: &infrav1.NutanixMachine{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						GPUWaitRetryAfterAnnotation: fixedNow.Add(-time.Minute).Format(time.RFC3339),
+					},
+				},
+			},
+		}
+		assert.NoError(t, errIfGPUWaitBackoffActive(rctx))
 	})
 }
 
