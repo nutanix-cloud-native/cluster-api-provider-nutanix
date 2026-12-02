@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	prismModels "github.com/nutanix/ntnx-api-golang-clients/prism-go-client/v4/models/prism/v4/config"
 	"k8s.io/utils/ptr"
@@ -33,10 +34,21 @@ import (
 
 const failedSubtasksFilter = "parentTask/extId eq '%s' and status eq Prism.Config.TaskStatus'FAILED'"
 
-// waitForConvergedOperation waits for a Prism task and, on failure, appends
-// error messages from failed child subtasks so callers see the actionable
-// infrastructure reason (for example DHCP pool exhaustion) rather than only
-// the generic parent-task error.
+const (
+	// maxSubtaskDepth bounds how far enrichment walks a failed Prism task tree.
+	maxSubtaskDepth = 5
+	// maxSubtaskMessages caps diagnostic child messages kept on the enriched error.
+	maxSubtaskMessages = 5
+	// maxSubtasksFetched caps List/Get calls made while enriching one failure,
+	// including the parent-Get fallback.
+	maxSubtasksFetched = 32
+	// subtaskEnrichmentTimeout bounds Prism Tasks calls on the failure path so
+	// a slow Tasks API cannot stall the reconcile worker.
+	subtaskEnrichmentTimeout = 10 * time.Second
+)
+
+// waitForConvergedOperation waits for a Prism task and, on failure, enriches the
+// error with structured parent/child Prism messages for classification.
 func waitForConvergedOperation[T any](ctx context.Context, client *v4Converged.Client, op converged.Operation[T]) ([]*T, error) {
 	if op == nil {
 		return nil, fmt.Errorf("operation is nil")
@@ -49,73 +61,246 @@ func waitForConvergedOperation[T any](ctx context.Context, client *v4Converged.C
 }
 
 func enrichTaskErrorWithFailedSubtasks(ctx context.Context, client *v4Converged.Client, parentTaskUUID string, parentErr error) error {
-	if parentErr == nil || parentTaskUUID == "" || client == nil {
+	if parentErr == nil || parentTaskUUID == "" || client == nil || client.Tasks == nil {
+		return parentErr
+	}
+	// op.Wait often fails because the reconcile context is already canceled.
+	// Listing tasks with that context only produces more errors.
+	if ctx.Err() != nil {
 		return parentErr
 	}
 
-	subtaskErrs := collectFailedSubtaskErrors(ctx, client, parentTaskUUID, map[string]struct{}{})
-	if len(subtaskErrs) == 0 {
-		return parentErr
+	enrichCtx, cancel := context.WithTimeout(ctx, subtaskEnrichmentTimeout)
+	defer cancel()
+
+	parentMsgs := prismMessagesFromError(parentErr)
+	childMsgs, childDetails := collectFailedSubtaskMessages(enrichCtx, client, parentTaskUUID)
+	if len(childMsgs) == 0 && len(childDetails) == 0 {
+		if len(parentMsgs) == 0 {
+			return parentErr
+		}
+		return &services.EnrichedTaskError{Err: parentErr, Parent: parentMsgs}
 	}
 
-	log := ctrl.LoggerFrom(ctx)
-	log.Error(parentErr, "Prism parent task failed; including failed subtask errors",
+	ctrl.LoggerFrom(ctx).V(1).Info("Prism parent task failed; including failed subtask errors",
+		"error", parentErr,
 		"taskUUID", parentTaskUUID,
-		"subtaskErrors", subtaskErrs,
+		"subtaskErrors", childDetails,
 	)
-	return fmt.Errorf("%w; failed_subtasks: %s", parentErr, strings.Join(subtaskErrs, "; "))
+
+	return &services.EnrichedTaskError{
+		Err:      parentErr,
+		Parent:   parentMsgs,
+		Children: childMsgs,
+		Details:  childDetails,
+	}
 }
 
-func collectFailedSubtaskErrors(ctx context.Context, client *v4Converged.Client, parentTaskUUID string, visited map[string]struct{}) []string {
-	if parentTaskUUID == "" {
-		return nil
+func prismMessagesFromError(err error) []converged.PrismMessage {
+	var taskErr *converged.TaskFailedError
+	if errors.As(err, &taskErr) {
+		return append([]converged.PrismMessage(nil), taskErr.Messages...)
 	}
-	if visited == nil {
-		visited = map[string]struct{}{}
-	}
-	if _, seen := visited[parentTaskUUID]; seen {
-		return nil
-	}
-	visited[parentTaskUUID] = struct{}{}
+	return nil
+}
 
+func prismMessagesFromTask(task *prismModels.Task) []converged.PrismMessage {
+	if task == nil {
+		return nil
+	}
+	out := make([]converged.PrismMessage, 0, len(task.ErrorMessages))
+	for _, msg := range task.ErrorMessages {
+		pm := converged.PrismMessage{
+			Code:       ptr.Deref(msg.Code, ""),
+			ErrorGroup: ptr.Deref(msg.ErrorGroup, ""),
+			Message:    ptr.Deref(msg.Message, ""),
+		}
+		if pm.Code == "" && pm.Message == "" {
+			continue
+		}
+		out = append(out, pm)
+	}
+	return out
+}
+
+// subtaskWalk bounds one enrichment pass: cycle protection, depth, fetch
+// count, and unique messages shared across parent and child tasks.
+type subtaskWalk struct {
+	seenMsgs map[string]struct{}
+	seenCode map[string]struct{}
+	msgs     []string
+	children []converged.PrismMessage
+	visited  map[string]struct{}
+	fetched  int
+}
+
+func collectFailedSubtaskMessages(ctx context.Context, client *v4Converged.Client, parentTaskUUID string) ([]converged.PrismMessage, []string) {
+	w := &subtaskWalk{
+		seenMsgs: map[string]struct{}{},
+		seenCode: map[string]struct{}{},
+		visited:  map[string]struct{}{},
+	}
+	w.walk(ctx, client, parentTaskUUID, 0)
+	return w.children, w.msgs
+}
+
+func (w *subtaskWalk) walk(ctx context.Context, client *v4Converged.Client, parentTaskUUID string, depth int) {
+	if ctx.Err() != nil || parentTaskUUID == "" || depth >= maxSubtaskDepth || w.full() {
+		return
+	}
+	if _, seen := w.visited[parentTaskUUID]; seen {
+		return
+	}
+	w.visited[parentTaskUUID] = struct{}{}
+	if !w.allowFetch() {
+		return
+	}
+
+	w.fetched++
 	log := ctrl.LoggerFrom(ctx)
 	children, err := listFailedChildTasks(ctx, client, parentTaskUUID)
 	if err != nil {
-		log.Error(err, "failed to list Prism subtasks while collecting failure details", "parentTaskUUID", parentTaskUUID)
-		children = failedSubtasksFromParentGet(ctx, client, parentTaskUUID)
+		log.V(1).Info("failed to list Prism subtasks while collecting failure details",
+			"error", err,
+			"parentTaskUUID", parentTaskUUID,
+		)
+		if ctx.Err() != nil || !listFailureAllowsParentFallback(err) {
+			return
+		}
+		children = w.failedSubtasksFromParentGet(ctx, client, parentTaskUUID)
 	}
 
-	var msgs []string
 	for i := range children {
+		if ctx.Err() != nil || w.full() {
+			return
+		}
 		child := children[i]
 		if child.Status == nil || *child.Status != prismModels.TASKSTATUS_FAILED {
 			continue
 		}
-		detail := formatTaskError(&child)
 		childUUID := ptr.Deref(child.ExtId, "")
-		log.Info("failed Prism subtask",
-			"parentTaskUUID", parentTaskUUID,
-			"subtaskUUID", childUUID,
-			"operation", taskOperation(&child),
-			"error", detail,
-		)
-		msgs = append(msgs, detail)
+		detail, added := w.addTask(&child)
+		if added {
+			log.V(1).Info("failed Prism subtask",
+				"parentTaskUUID", parentTaskUUID,
+				"subtaskUUID", childUUID,
+				"operation", taskOperation(&child),
+				"error", detail,
+			)
+		}
 		if childUUID != "" {
-			msgs = append(msgs, collectFailedSubtaskErrors(ctx, client, childUUID, visited)...)
+			w.walk(ctx, client, childUUID, depth+1)
 		}
 	}
-	return msgs
+}
+
+func (w *subtaskWalk) allowFetch() bool {
+	return w.fetched < maxSubtasksFetched && !w.full()
+}
+
+func (w *subtaskWalk) full() bool {
+	return len(w.msgs) >= maxSubtaskMessages || len(w.seenMsgs) >= maxSubtaskMessages
+}
+
+// addTask records a failed task's messages/codes that have not already been seen.
+func (w *subtaskWalk) addTask(task *prismModels.Task) (string, bool) {
+	if w.full() {
+		return "", false
+	}
+
+	var fresh []string
+	var hadMessage bool
+	for _, pm := range prismMessagesFromTask(task) {
+		if w.full() {
+			break
+		}
+		if pm.Code != "" {
+			if _, ok := w.seenCode[pm.Code]; !ok {
+				w.seenCode[pm.Code] = struct{}{}
+				w.children = append(w.children, pm)
+			}
+		}
+		if pm.Message == "" {
+			continue
+		}
+		hadMessage = true
+		if _, ok := w.seenMsgs[pm.Message]; ok {
+			continue
+		}
+		w.seenMsgs[pm.Message] = struct{}{}
+		fresh = append(fresh, pm.Message)
+		if pm.Code == "" {
+			w.children = append(w.children, pm)
+		}
+	}
+	var legacy string
+	if task != nil {
+		legacy = ptr.Deref(task.LegacyErrorMessage, "")
+	}
+	if legacy != "" && !w.full() {
+		hadMessage = true
+		if _, ok := w.seenMsgs[legacy]; !ok {
+			w.seenMsgs[legacy] = struct{}{}
+			fresh = append(fresh, legacy)
+			w.children = append(w.children, converged.PrismMessage{Message: legacy})
+		}
+	}
+	if len(fresh) == 0 {
+		if hadMessage {
+			return "", false
+		}
+		const placeholder = "no error message provided"
+		if _, ok := w.seenMsgs[placeholder]; ok {
+			return "", false
+		}
+		w.seenMsgs[placeholder] = struct{}{}
+		fresh = append(fresh, placeholder)
+	}
+
+	detail := fmt.Sprintf("[%s] %s", taskOperation(task), strings.Join(fresh, "; "))
+	w.msgs = append(w.msgs, detail)
+	return detail, true
 }
 
 func listFailedChildTasks(ctx context.Context, client *v4Converged.Client, parentTaskUUID string) ([]prismModels.Task, error) {
-	return client.Tasks.List(ctx, converged.WithFilter(fmt.Sprintf(failedSubtasksFilter, parentTaskUUID)))
+	if client == nil || client.Tasks == nil {
+		return nil, fmt.Errorf("tasks client is nil")
+	}
+	// OData string literals escape a single quote by doubling it.
+	filterID := strings.ReplaceAll(parentTaskUUID, "'", "''")
+	return client.Tasks.List(ctx, converged.WithFilter(fmt.Sprintf(failedSubtasksFilter, filterID)))
 }
 
-func failedSubtasksFromParentGet(ctx context.Context, client *v4Converged.Client, parentTaskUUID string) []prismModels.Task {
+// listFailureAllowsParentFallback reports whether List failed because the
+// failed-subtask filter is unsupported or rejected. Transient failures are
+// not worth a 1+N Get fallback that would fail the same way.
+func listFailureAllowsParentFallback(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if converged.IsRateLimit(err) || converged.IsInternal(err) || converged.IsNotFound(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "filter") ||
+		strings.Contains(msg, "unsupported") ||
+		strings.Contains(msg, "not supported") ||
+		strings.Contains(msg, "odata")
+}
+
+func (w *subtaskWalk) failedSubtasksFromParentGet(ctx context.Context, client *v4Converged.Client, parentTaskUUID string) []prismModels.Task {
+	if ctx.Err() != nil || client == nil || client.Tasks == nil || !w.allowFetch() {
+		return nil
+	}
+
 	log := ctrl.LoggerFrom(ctx)
+	w.fetched++
 	parent, err := client.Tasks.Get(ctx, parentTaskUUID)
 	if err != nil {
-		log.Error(err, "failed to get Prism parent task while collecting subtask failure details", "parentTaskUUID", parentTaskUUID)
+		log.V(1).Info("failed to get Prism parent task while collecting subtask failure details",
+			"error", err,
+			"parentTaskUUID", parentTaskUUID,
+		)
 		return nil
 	}
 	if parent == nil || len(parent.SubTasks) == 0 {
@@ -124,12 +309,19 @@ func failedSubtasksFromParentGet(ctx context.Context, client *v4Converged.Client
 
 	children := make([]prismModels.Task, 0, len(parent.SubTasks))
 	for _, ref := range parent.SubTasks {
+		if ctx.Err() != nil || !w.allowFetch() {
+			break
+		}
 		if ref.ExtId == nil || *ref.ExtId == "" {
 			continue
 		}
+		w.fetched++
 		child, err := client.Tasks.Get(ctx, *ref.ExtId)
 		if err != nil {
-			log.Error(err, "failed to get Prism subtask while collecting failure details", "subtaskUUID", *ref.ExtId)
+			log.V(1).Info("failed to get Prism subtask while collecting failure details",
+				"error", err,
+				"subtaskUUID", *ref.ExtId,
+			)
 			continue
 		}
 		if child != nil {
@@ -152,46 +344,25 @@ func taskOperation(task *prismModels.Task) string {
 	return "unknown"
 }
 
-func formatTaskError(task *prismModels.Task) string {
-	op := taskOperation(task)
-
-	var parts []string
-	if task != nil {
-		for _, msg := range task.ErrorMessages {
-			if msg.Message != nil && *msg.Message != "" {
-				parts = appendUnique(parts, *msg.Message)
-			}
-		}
-		if legacy := ptr.Deref(task.LegacyErrorMessage, ""); legacy != "" {
-			parts = appendUnique(parts, legacy)
-		}
-	}
-	if len(parts) == 0 {
-		parts = append(parts, "no error message provided")
-	}
-	return fmt.Sprintf("[%s] %s", op, strings.Join(parts, "; "))
-}
-
-func appendUnique(parts []string, msg string) []string {
-	for _, existing := range parts {
-		if existing == msg {
-			return parts
-		}
-	}
-	return append(parts, msg)
-}
-
+// isRetryableAPIError reports whether err should be retried (requeued) rather
+// than stamped as a terminal failure. Only ClassRetriable and ClassUnknown
+// retry; ClassAccepted and ClassTerminal do not.
 func isRetryableAPIError(err error) bool {
-	switch {
-	case converged.IsNotFound(err), services.IsTerminalError(err):
+	if err == nil {
 		return false
-	case converged.IsRateLimit(err), converged.IsInternal(err):
+	}
+	switch services.ClassifyError(err) {
+	case services.ClassRetriable, services.ClassUnknown:
 		return true
 	default:
-		var apiErr *converged.APIError
-		if errors.As(err, &apiErr) {
-			return false
-		}
-		return true
+		return false
+	}
+}
+
+// taskFailedErrorFromPrismTask builds a TaskFailedError from a Prism task.
+func taskFailedErrorFromPrismTask(taskUUID string, task *prismModels.Task) error {
+	return &converged.TaskFailedError{
+		TaskUUID: taskUUID,
+		Messages: prismMessagesFromTask(task),
 	}
 }
