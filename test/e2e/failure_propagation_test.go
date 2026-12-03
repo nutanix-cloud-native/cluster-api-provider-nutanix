@@ -1,0 +1,160 @@
+//go:build e2e
+
+/*
+Copyright 2026 Nutanix
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package e2e
+
+import (
+	"regexp"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/cluster-api/test/framework"
+	"sigs.k8s.io/cluster-api/test/framework/clusterctl"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
+)
+
+const missingFailurePropagationImage = "capx-missing-image-failure-propagation"
+
+// The cluster template MHC uses a 10 minute nodeStartupTimeout. This spec
+// shortens that value so Machine Health Check actually deletes the machine
+// during the test. The failure record does not depend on the timeout.
+const failurePropagationNodeStartupTimeout = "1m0s"
+
+var _ = Describe("NutanixMachine failure propagation", Label("failure-propagation"), func() {
+	const specName = "failure-propagation"
+
+	var (
+		namespace        *corev1.Namespace
+		clusterName      string
+		clusterResources *clusterctl.ApplyClusterTemplateAndWaitResult
+		cancelWatches    func()
+		testHelper       testHelperInterface
+	)
+
+	BeforeEach(func() {
+		testHelper = newTestHelper(e2eConfig)
+		clusterName = testHelper.generateTestClusterName(specName)
+		clusterResources = new(clusterctl.ApplyClusterTemplateAndWaitResult)
+		Expect(bootstrapClusterProxy).NotTo(BeNil(), "BootstrapClusterProxy can't be nil")
+		namespace, cancelWatches = setupSpecNamespace(ctx, specName, bootstrapClusterProxy, artifactFolder)
+	})
+
+	AfterEach(func() {
+		dumpSpecResourcesAndCleanup(ctx, specName, bootstrapClusterProxy, artifactFolder, namespace, cancelWatches, clusterResources.Cluster, e2eConfig.GetIntervals, skipCleanup)
+	})
+
+	It("keeps the image error after Machine Health Check deletes the NutanixMachine", func() {
+		By("applying a cluster whose machine image does not exist")
+		template := clusterctl.ConfigCluster(ctx, clusterctl.ConfigClusterInput{
+			LogFolder:                artifactFolder,
+			ClusterctlConfigPath:     clusterctlConfigPath,
+			KubeconfigPath:           bootstrapClusterProxy.GetKubeconfigPath(),
+			InfrastructureProvider:   clusterctl.DefaultInfrastructureProvider,
+			Flavor:                   clusterctl.DefaultFlavor,
+			Namespace:                namespace.Name,
+			ClusterName:              clusterName,
+			KubernetesVersion:        e2eConfig.MustGetVariable(KubernetesVersion),
+			ControlPlaneMachineCount: ptr.To(int64(1)),
+			WorkerMachineCount:       ptr.To(int64(1)),
+		})
+		Expect(template).NotTo(BeNil())
+		rendered := string(template)
+		rendered = regexp.MustCompile(`(?m)(image:\n\s+name: )\S+`).ReplaceAllString(rendered, "${1}"+missingFailurePropagationImage)
+		rendered = regexp.MustCompile(`nodeStartupTimeout: \S+`).ReplaceAllString(rendered, "nodeStartupTimeout: "+failurePropagationNodeStartupTimeout)
+		Expect(rendered).To(ContainSubstring(missingFailurePropagationImage))
+		Expect(rendered).To(ContainSubstring("nodeStartupTimeout: " + failurePropagationNodeStartupTimeout))
+		Expect(bootstrapClusterProxy.CreateOrUpdate(ctx, []byte(rendered))).To(Succeed())
+
+		clusterResources.Cluster = framework.GetClusterByName(ctx, framework.GetClusterByNameInput{
+			Getter:    bootstrapClusterProxy.GetClient(),
+			Name:      clusterName,
+			Namespace: namespace.Name,
+		})
+		Expect(clusterResources.Cluster).NotTo(BeNil())
+
+		c := bootstrapClusterProxy.GetClient()
+		var failed infrav1.NutanixMachine
+		By("waiting for CAPX to set the existing NutanixMachine failure status")
+		Eventually(func(g Gomega) {
+			list := &infrav1.NutanixMachineList{}
+			g.Expect(c.List(ctx, list, client.InNamespace(namespace.Name))).To(Succeed())
+			for i := range list.Items {
+				message := ""
+				if list.Items[i].Status.FailureMessage != nil {
+					message = *list.Items[i].Status.FailureMessage
+				}
+				if list.Items[i].Status.FailureReason != nil && *list.Items[i].Status.FailureReason == "CreateError" {
+					g.Expect(message).To(ContainSubstring("image"))
+					failed = list.Items[i]
+					return
+				}
+			}
+			g.Expect(failed.Name).NotTo(BeEmpty())
+		}).WithTimeout(8 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
+
+		By("waiting for the failure record to copy that error without clearing the machine status")
+		var record infrav1.NutanixMachineFailure
+		Eventually(func(g Gomega) {
+			list := &infrav1.NutanixMachineFailureList{}
+			g.Expect(c.List(ctx, list, client.InNamespace(namespace.Name))).To(Succeed())
+			for i := range list.Items {
+				if list.Items[i].Spec.NutanixMachineRef.UID == failed.UID {
+					record = list.Items[i]
+					return
+				}
+			}
+			g.Expect(record.Name).NotTo(BeEmpty())
+		}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
+
+		Expect(record.Status.FailureMessage).To(ContainSubstring(missingFailurePropagationImage))
+		Expect(record.Status.FailedResources).To(ContainElement(infrav1.FailureResourceImage))
+		Expect(record.Status.MachineFailureReason).To(Equal("CreateError"))
+		Expect(record.Status.MachineDeleted).To(BeFalse())
+		Expect(record.Spec.ClusterName).To(Equal(clusterName))
+
+		stillThere := &infrav1.NutanixMachine{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(&failed), stillThere)).To(Succeed())
+		Expect(stillThere.Status.FailureReason).NotTo(BeNil())
+		Expect(*stillThere.Status.FailureReason).To(Equal("CreateError"))
+		Expect(stillThere.Status.FailureMessage).NotTo(BeNil())
+		Expect(*stillThere.Status.FailureMessage).To(ContainSubstring(missingFailurePropagationImage))
+
+		By("waiting for Machine Health Check to delete the machine")
+		Eventually(func(g Gomega) {
+			current := &infrav1.NutanixMachine{}
+			err := c.Get(ctx, client.ObjectKeyFromObject(&failed), current)
+			g.Expect(client.IgnoreNotFound(err)).To(Succeed())
+			g.Expect(err).To(HaveOccurred(), "NutanixMachine %s is still present", failed.Name)
+		}).WithTimeout(8 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
+
+		By("confirming the failure record still has the image error")
+		preserved := &infrav1.NutanixMachineFailure{}
+		Expect(c.Get(ctx, client.ObjectKeyFromObject(&record), preserved)).To(Succeed())
+		Expect(preserved.Status.MachineDeleted).To(BeTrue())
+		Expect(preserved.Status.FailurePresentAtDeletion).To(BeTrue())
+		Expect(preserved.Status.FailureMessage).To(Equal(record.Status.FailureMessage))
+		Expect(preserved.Status.FailedResources).To(ContainElement(infrav1.FailureResourceImage))
+		Expect(preserved.Status.ResourceContext.Image).NotTo(BeNil())
+		Expect(preserved.Status.ResourceContext.Image.Name).To(Equal(missingFailurePropagationImage))
+	})
+})
