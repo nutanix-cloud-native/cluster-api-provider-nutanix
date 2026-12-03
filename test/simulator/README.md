@@ -119,6 +119,55 @@ workload cluster's nodes; that is the harness's job (see below). The driver
 also stamps the `cluster.x-k8s.io/v1beta1` contract label on the CAPX CRDs,
 which kustomize normally adds and CAPI core requires.
 
+## Error-injection catalog
+
+End-to-end description, the knobs, and the manual run steps are in
+[docs/error_injection.md](../../docs/error_injection.md).
+
+`make test-ei` runs 100 cluster-create cases through the same unmodified CAPX
+manager. Each case injects one Prism failure (HTTP status, v4 `errorGroup`,
+task failure, missing image/subnet/cluster, IP pool exhaustion, a dropped
+connection, or a delete error), then checks the machine and that delete leaves
+no VM behind. A transient fault is armed for exactly one response: the first
+call returns the error and the next call for that retry succeeds. A failing
+case writes `_artifacts/ei/cases/<id>.txt` (the expectation, the machine
+status, and the tail of the CAPX log) and `_artifacts/ei/junit.xml`.
+
+```sh
+make test-ei                                  # all 100, against ntnx-sim
+make test-ei EI_CASES=http                    # one class
+make test-ei EI_CASES=EI-001,EI-013           # selected ids
+make test-ei EI_SOAK=20                       # plus 20 create/delete iterations; the first create is a 503
+make test-ei-rounds                            # 10000 rounds, every negative status, no hardware
+make test-ei-rounds EI_ROUNDS=20              # a short leak/duplicate sample
+```
+
+`make test-ei-rounds` does not start CAPX. It drives the simulator's Prism
+APIs directly, which is what makes 10000 rounds finish in minutes. Each round
+injects every transient status (408, 429, 500, 502, 503, 504) and every
+terminal status (400, 401, 403, 404, 405, 409, 412, 415, 422, 428) into VM
+create, category create, protection-policy create, v4 recovery-plan create,
+and the v3 recovery-plan create CAPX uses for virtual HA. The same round
+injects those statuses into the reads cluster create makes: images, subnets,
+clusters, storage containers, tasks, and the domain manager. A transient
+status is returned once; the retry with the same `NTNX-Request-Id` succeeds
+and leaves one object, then delete leaves zero. A terminal status stores
+nothing. The round fails if the inventory changed.
+
+Negative statuses cannot be forced out of a live Prism Central, so this bar
+runs against ntnx-sim. The controller catalog above is the real CAPX manager
+against that same simulator. A live Prism run is the existing hardware e2e
+(`make test-e2e-cilium`), which has no injected faults.
+
+Classes: `http`, `group`, `task`, `power`, `lookup`, `category`, `cluster`,
+`idempotency`, `resource`, `delete`. The expected behavior of each case is the
+`Expect` and `Note` fields in `test/ei/catalog.go`. Groups that share a CAPX
+branch are listed in `AliasedGroups` instead of being copied into identical
+rows. The nightly workflow is `.github/workflows/ei-nightly.yaml`.
+
+`PUT /-/faults` replaces the simulator fault plan. `DELETE /-/faults` clears
+it. `GET /-/vms` lists VMs for the orphan check.
+
 ## Using it as a library
 
 ```go

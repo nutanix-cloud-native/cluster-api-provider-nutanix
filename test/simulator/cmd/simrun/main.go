@@ -57,6 +57,7 @@ import (
 	credentials "github.com/nutanix-cloud-native/prism-go-client/environment/credentials"
 
 	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
+	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/test/ei"
 	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/test/simulator"
 )
 
@@ -69,17 +70,22 @@ const (
 )
 
 var (
-	repoRoot   = flag.String("repo", ".", "CAPX checkout (needs config/crd/bases)")
-	binDir     = flag.String("bin", "bin", "directory holding the manager, capi-manager and ntnx-sim binaries")
-	assets     = flag.String("assets", os.Getenv("KUBEBUILDER_ASSETS"), "envtest binaries (default $KUBEBUILDER_ASSETS; see `setup-envtest use -p path`)")
-	workdir    = flag.String("workdir", "", "working directory for logs and certs")
-	machines   = flag.Int("machines", 1, "number of machines to create")
-	vmCreate   = flag.Duration("vm-create", 0, "ntnx-sim VM create task duration")
-	vmPowerOn  = flag.Duration("vm-power-on", 0, "ntnx-sim VM power-on task duration")
-	vmDelete   = flag.Duration("vm-delete", 0, "ntnx-sim VM delete task duration")
-	timeout    = flag.Duration("timeout", 10*time.Minute, "overall timeout")
-	concurrent = flag.Int("max-concurrent-reconciles", 10, "CAPX --max-concurrent-reconciles")
-	keep       = flag.Bool("keep", false, "do not delete the cluster at the end")
+	repoRoot       = flag.String("repo", ".", "CAPX checkout (needs config/crd/bases)")
+	binDir         = flag.String("bin", "bin", "directory holding the manager, capi-manager and ntnx-sim binaries")
+	assets         = flag.String("assets", os.Getenv("KUBEBUILDER_ASSETS"), "envtest binaries (default $KUBEBUILDER_ASSETS; see `setup-envtest use -p path`)")
+	workdir        = flag.String("workdir", "", "working directory for logs and certs")
+	machines       = flag.Int("machines", 1, "number of machines to create")
+	vmCreate       = flag.Duration("vm-create", 0, "ntnx-sim VM create task duration")
+	vmPowerOn      = flag.Duration("vm-power-on", 0, "ntnx-sim VM power-on task duration")
+	vmDelete       = flag.Duration("vm-delete", 0, "ntnx-sim VM delete task duration")
+	timeout        = flag.Duration("timeout", 10*time.Minute, "overall timeout")
+	concurrent     = flag.Int("max-concurrent-reconciles", 10, "CAPX --max-concurrent-reconciles")
+	keep           = flag.Bool("keep", false, "do not delete the cluster at the end")
+	runEI          = flag.Bool("ei", false, "run the error-injection catalog instead of the scale scenario")
+	eiCases        = flag.String("cases", "all", "ei filter: all, a class, or comma-separated EI- ids")
+	eiSoak         = flag.Int("soak", 0, "extra create/delete iterations after the catalog; 5000 is the qualification bar")
+	eiLeak         = flag.Int("leak", 0, "sequential leak/duplicate iterations; skips the catalog. 1000 is the local bar")
+	eiLeakClusters = flag.Int("leak-clusters", 10, "clusters walked one at a time by --leak")
 )
 
 type procs struct {
@@ -160,6 +166,17 @@ func run() error {
 		return err
 	}
 
+	if *runEI {
+		return ei.Run(ctx, ei.Options{
+			WorkDir:  *workdir,
+			SimURL:   "https://" + simAddr,
+			Filter:   *eiCases,
+			Soak:     *eiSoak,
+			Leak:     *eiLeak,
+			Clusters: *eiLeakClusters,
+			Client:   c,
+		})
+	}
 	provisionedIn, err := provision(ctx, c)
 	if err != nil {
 		return err
@@ -547,7 +564,8 @@ func waitHTTP(ctx context.Context, url string) error {
 }
 
 // capiCRDDir locates the CAPI core CRDs inside the module cache, so the
-// installed CRDs match the CAPI version CAPX is built against.
+// installed CRDs match the CAPI version CAPX is built against. CAPI 1.14
+// moved them from config/crd/bases to core/config/crd/bases.
 func capiCRDDir() (string, error) {
 	cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/cluster-api")
 	cmd.Dir = *repoRoot
@@ -555,7 +573,18 @@ func capiCRDDir() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("locating sigs.k8s.io/cluster-api module: %w", err)
 	}
-	return filepath.Join(string(bytes.TrimSpace(out)), "config", "crd", "bases"), nil
+	root := string(bytes.TrimSpace(out))
+	for _, rel := range []string{
+		filepath.Join("config", "crd", "bases"),
+		filepath.Join("core", "config", "crd", "bases"),
+	} {
+		dir := filepath.Join(root, rel)
+		info, statErr := os.Stat(dir)
+		if statErr == nil && info.IsDir() {
+			return dir, nil
+		}
+	}
+	return "", fmt.Errorf("CAPI CRDs not found under %s", root)
 }
 
 func labelCAPXCRDs(cfg *rest.Config) error {

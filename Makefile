@@ -256,6 +256,34 @@ test-sim: ntnx-sim ## Run the CAPX manager and CAPI core against ntnx-sim under 
 	go build -o bin/simrun ./test/simulator/cmd/simrun
 	KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" bin/simrun --machines $(SIM_MACHINES) $(SIM_ARGS)
 
+EI_CASES ?= all
+EI_SOAK ?= 0
+EI_ROUNDS ?= 10000
+EI_LEAK ?= 1000
+EI_LEAK_CLUSTERS ?= 10
+EI_TIMEOUT ?= 180m
+.PHONY: test-ei-rounds
+test-ei-rounds: ## 10000 Prism rounds: every negative status on VM, category, protection policy, recovery plan, and the cluster-create reads. No controller, no hardware.
+	EI_ROUNDS=$(EI_ROUNDS) go test -count=1 -timeout 60m ./test/simulator/ -run TestNegativeRoundTrip
+
+.PHONY: test-ei-leak
+test-ei-leak: ntnx-sim ## Sequential leak and duplicate run: EI_LEAK iterations across EI_LEAK_CLUSTERS clusters, one machine at a time.
+	CGO_ENABLED=0 go build -o bin/manager .
+	CGO_ENABLED=0 go build -o bin/capi-manager sigs.k8s.io/cluster-api/core
+	CGO_ENABLED=0 go build -o bin/simrun ./test/simulator/cmd/simrun
+	mkdir -p _artifacts/ei
+	KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" bin/simrun --ei --leak $(EI_LEAK) --leak-clusters $(EI_LEAK_CLUSTERS) \
+		--timeout $(EI_TIMEOUT) --workdir _artifacts/ei $(SIM_ARGS)
+
+.PHONY: test-ei
+test-ei: ntnx-sim ## Run the error-injection catalog (and optional soak) against ntnx-sim. No Prism hardware.
+	CGO_ENABLED=0 go build -o bin/manager .
+	CGO_ENABLED=0 go build -o bin/capi-manager sigs.k8s.io/cluster-api/core
+	CGO_ENABLED=0 go build -o bin/simrun ./test/simulator/cmd/simrun
+	mkdir -p _artifacts/ei
+	KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" bin/simrun --ei --cases "$(EI_CASES)" --soak $(EI_SOAK) \
+		--timeout $(EI_TIMEOUT) --workdir _artifacts/ei $(SIM_ARGS)
+
 .PHONY: build-e2e
 build-e2e: generate ## Build e2e binary.
 	echo "Git commit hash: ${GIT_COMMIT_HASH}"

@@ -380,6 +380,65 @@ func TestTaskFailureInjection(t *testing.T) {
 	require.Empty(t, found, "a failed create must not leave a VM that CAPX would adopt")
 }
 
+func TestScriptedFaultPlan(t *testing.T) {
+	env := newTestEnv(t, DefaultConfig())
+	body := `{"rules":[{"method":"GET","pathContains":"/content/images","status":403,"errorGroup":"FORBIDDEN","code":"SIM-403","times":1,"message":"images forbidden"}]}`
+	req, err := http.NewRequest(http.MethodPut, env.server.URL+"/-/faults", strings.NewReader(body))
+	require.NoError(t, err)
+	resp, err := env.server.Client().Do(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	_ = resp.Body.Close()
+
+	getImages := func() *http.Response {
+		t.Helper()
+		r, err := http.NewRequest(http.MethodGet, env.server.URL+"/api/vmm/v4.2/content/images", nil)
+		require.NoError(t, err)
+		r.SetBasicAuth(testUser, testPass)
+		resp, err := env.server.Client().Do(r)
+		require.NoError(t, err)
+		return resp
+	}
+	resp = getImages()
+	require.Equal(t, http.StatusForbidden, resp.StatusCode)
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	require.Contains(t, string(raw), "FORBIDDEN")
+	resp = getImages()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	_ = resp.Body.Close()
+
+	env.sim.SetFaultPlan(FaultPlan{TaskRules: []TaskFault{{
+		Operation: opVMCreate, ErrorGroup: "VM_INVALID_ARGUMENT", Code: "VMM-30102",
+		Message: "bad spec", Times: 1,
+	}}})
+	client := env.convergedClient(t)
+	pe, subnet, image := seededIDs(t, env)
+	_, err = client.VMs.Create(context.Background(), capxVM("badspec", pe, subnet, image))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "bad spec")
+	found, err := client.VMs.List(context.Background(), converged.WithFilter("name eq 'badspec'"))
+	require.NoError(t, err)
+	require.Empty(t, found)
+
+	env.sim.SetFaultPlan(FaultPlan{TaskRules: []TaskFault{{
+		Operation: opVMCreate, ErrorGroup: "VM_INVALID_ARGUMENT", Code: "VMM-30102",
+		Message: "saved anyway", PublishVM: true, Times: 1,
+	}}})
+	_, err = client.VMs.Create(context.Background(), capxVM("visible", pe, subnet, image))
+	require.Error(t, err)
+	found, err = client.VMs.List(context.Background(), converged.WithFilter("name eq 'visible'"))
+	require.NoError(t, err)
+	require.Len(t, found, 1, "PublishVM leaves the VM for CAPX to adopt")
+
+	req, err = http.NewRequest(http.MethodDelete, env.server.URL+"/-/faults", nil)
+	require.NoError(t, err)
+	resp, err = env.server.Client().Do(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	_ = resp.Body.Close()
+}
+
 func TestInternalErrorInjection(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Faults.InternalErrorEvery = 1

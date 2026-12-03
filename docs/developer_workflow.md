@@ -1,5 +1,9 @@
 # Developer workflow
 
+Error injection against the in-memory Prism simulator, including how to run
+one case or the full catalog by hand, is described in
+[error_injection.md](error_injection.md).
+
 ## Prerequisites
 
 This project requires the following to be installed on the developer's workstation.
