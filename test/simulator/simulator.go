@@ -17,11 +17,13 @@ limitations under the License.
 package simulator
 
 import (
+	"bufio"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -65,6 +67,15 @@ type Simulator struct {
 	sessionsMu sync.Mutex
 	// sessions holds NTNX_IGW_SESSION values issued by /api/nutanix/v3/users/me.
 	sessions map[string]struct{}
+
+	faultMu  sync.Mutex
+	plan     FaultPlan
+	httpHits []int
+	taskHits []int
+
+	callMu  sync.Mutex
+	callBuf []APICall
+	callPos int
 }
 
 // Option customises a Simulator.
@@ -118,6 +129,14 @@ func (s *Simulator) registerRoutes() {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	m.HandleFunc("GET /-/stats", s.handleStats)
+	m.HandleFunc("PUT /-/faults", s.handlePutFaults)
+	m.HandleFunc("DELETE /-/faults", s.handleDeleteFaults)
+	m.HandleFunc("GET /-/calls", s.handleAdminCalls)
+	m.HandleFunc("GET /-/inventory", s.handleAdminInventory)
+	m.HandleFunc("GET /-/vms", s.handleAdminListVMs)
+	m.HandleFunc("POST /-/admin/vms", s.handleAdminSeedVM)
+	m.HandleFunc("DELETE /-/admin/vms", s.handleAdminDeleteVM)
+	m.HandleFunc("POST /-/admin/compact", s.handleAdminCompact)
 
 	// SDK version negotiation: every v4 SDK module probes this before its
 	// first call and keeps probing until it gets an answer.
@@ -126,12 +145,14 @@ func (s *Simulator) registerRoutes() {
 	// prism-go-client's v3 client logs in at construction time when session
 	// auth is enabled, which CAPX hard-codes. Nothing else v3 is served.
 	m.HandleFunc("GET /api/nutanix/v3/users/me", s.handleV3UsersMe)
+	s.registerV3RecoveryRoutes()
 	m.HandleFunc("/api/nutanix/v3/", s.handleV3NotImplemented)
 
 	s.registerVMMRoutes()
 	s.registerClusterMgmtRoutes()
 	s.registerNetworkingRoutes()
 	s.registerPrismRoutes()
+	s.registerDataPolicyRoutes()
 
 	m.HandleFunc("/api/", writeNotImplemented)
 	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -238,6 +259,10 @@ func (s *Simulator) faults(next http.Handler) http.Handler {
 				return
 			}
 		}
+		if rule, ok := s.takeHTTPFault(r); ok {
+			s.serveHTTPFault(w, r, next, rule)
+			return
+		}
 		n := s.reqSeq.Add(1)
 		if every := s.cfg.Faults.RateLimitEvery; every > 0 && n%uint64(every) == 0 {
 			s.stats.faultInjected("rate_limit")
@@ -264,8 +289,62 @@ func (s *Simulator) observe(next http.Handler) http.Handler {
 			route = r.Method + " " + r.URL.Path
 		}
 		s.stats.request(route, rec.status, time.Since(start))
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			s.recordCall(APICall{Method: r.Method, Path: r.URL.Path, Status: rec.status})
+		}
 		s.log.Debug("request", "method", r.Method, "path", r.URL.RequestURI(), "status", rec.status, "duration", time.Since(start))
 	})
+}
+
+// APICall is one Prism API response, in the order the simulator sent it.
+// GET /-/calls returns the calls since the fault plan was last replaced.
+type APICall struct {
+	Method string `json:"method"`
+	Path   string `json:"path"`
+	Status int    `json:"status"`
+}
+
+const callCap = 4000
+
+func (s *Simulator) recordCall(c APICall) {
+	s.callMu.Lock()
+	defer s.callMu.Unlock()
+	// A controller case makes a few dozen calls. The ring keeps a stuck client
+	// from growing this without copying the buffer on every request.
+	if s.callBuf == nil {
+		s.callBuf = make([]APICall, callCap)
+	}
+	s.callBuf[s.callPos%callCap] = c
+	s.callPos++
+}
+
+// Calls returns the recorded Prism API responses in the order they were sent,
+// keeping at most the most recent callCap entries.
+func (s *Simulator) Calls() []APICall {
+	s.callMu.Lock()
+	defer s.callMu.Unlock()
+	if s.callPos == 0 || s.callBuf == nil {
+		return nil
+	}
+	n := s.callPos
+	if n > callCap {
+		n = callCap
+	}
+	out := make([]APICall, n)
+	start := 0
+	if s.callPos > callCap {
+		start = s.callPos % callCap
+	}
+	for i := 0; i < n; i++ {
+		out[i] = s.callBuf[(start+i)%callCap]
+	}
+	return out
+}
+
+func (s *Simulator) clearCalls() {
+	s.callMu.Lock()
+	s.callPos = 0
+	s.callMu.Unlock()
 }
 
 type statusRecorder struct {
@@ -276,6 +355,16 @@ type statusRecorder struct {
 func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
+}
+
+// Hijack forwards to the underlying writer so a fault can drop the connection
+// after the handler has already committed simulator state.
+func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := r.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("response writer does not support hijacking")
+	}
+	return h.Hijack()
 }
 
 // stats aggregates request and task counters for /-/stats.

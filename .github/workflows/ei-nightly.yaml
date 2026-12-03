@@ -1,0 +1,66 @@
+name: Nightly CAPX error injection
+on:
+  schedule:
+    # 21:30 UTC. The scheduled run is 10000 simulator rounds plus the full
+    # controller catalog and 10 CAPX create/delete iterations.
+    - cron: "30 21 * * *"
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: "all, a class (http, group, task, power, lookup, category, cluster, idempotency, resource, delete), or EI-001,EI-013"
+        required: false
+        default: all
+        type: string
+      soak:
+        description: "CAPX create/delete iterations. The first VM create of each machine returns 503 once."
+        required: false
+        default: "0"
+        type: string
+      rounds:
+        description: "Simulator rounds covering VM, category, protection policy, recovery plan, and cluster-create reads. 10000 is the leak and duplicate bar."
+        required: false
+        default: "10000"
+        type: string
+permissions:
+  contents: read
+jobs:
+  error-injection:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install devbox
+        uses: jetify-com/devbox-install-action@v0.14.0
+        with:
+          enable-cache: "true"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-ei-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-go-ei-
+            ${{ runner.os }}-go-
+
+      - name: Run 10000-round leak and duplicate matrix
+        run: devbox run -- make test-ei-rounds EI_ROUNDS="${ROUNDS}"
+        env:
+          ROUNDS: ${{ github.event.inputs.rounds || '10000' }}
+
+      - name: Run error-injection catalog
+        run: devbox run -- make test-ei EI_CASES="${CASES}" EI_SOAK="${SOAK}"
+        env:
+          CASES: ${{ github.event.inputs.cases || 'all' }}
+          SOAK: ${{ github.event.inputs.soak || '10' }}
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capx-ei-results
+          path: _artifacts/ei
+          if-no-files-found: ignore

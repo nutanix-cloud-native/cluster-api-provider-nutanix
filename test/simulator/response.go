@@ -100,10 +100,18 @@ func newErrorResponse(errorGroup, code, message string) *prismerror.ErrorRespons
 }
 
 // writeError writes a v4-style error response. prism-go-client classifies
-// 404 as NotFound, 429 as RateLimit and 5xx as Internal from the status
-// alone; errorGroup is consulted for other statuses.
+// 401, 403, 404, 429 and 5xx from the status alone; errorGroup is consulted
+// for every other status.
 func writeError(w http.ResponseWriter, status int, errorGroup, message string) {
-	writeJSON(w, status, "", errorEnvelope{Data: newErrorResponse(errorGroup, fmt.Sprintf("SIM-%d", status), message)})
+	writeAPIError(w, status, errorGroup, fmt.Sprintf("SIM-%d", status), message)
+}
+
+// writeAPIError writes a v4 error response with an explicit AppMessage code.
+func writeAPIError(w http.ResponseWriter, status int, errorGroup, code, message string) {
+	if code == "" {
+		code = fmt.Sprintf("SIM-%d", status)
+	}
+	writeJSON(w, status, "", errorEnvelope{Data: newErrorResponse(errorGroup, code, message)})
 }
 
 func writeNotFound(w http.ResponseWriter, kind, extID string) {

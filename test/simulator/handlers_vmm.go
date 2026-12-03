@@ -129,7 +129,7 @@ func (s *Simulator) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 		writeBadRequest(w, msg)
 		return
 	}
-	if max := s.cfg.Limits.MaxVMs; max > 0 && len(s.store.vms) >= max {
+	if max := s.vmLimit(); max > 0 && len(s.store.vms) >= max {
 		writeError(w, http.StatusBadRequest, "VM_LIMIT_EXCEEDED", fmt.Sprintf("simulated Prism Central holds at most %d VMs", max))
 		return
 	}

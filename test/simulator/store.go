@@ -122,27 +122,48 @@ type seededEntity[T any] struct {
 type store struct {
 	mu sync.RWMutex
 
-	clusters          []*seededEntity[clustermgmtconfig.Cluster]
-	subnets           []*seededEntity[networkingconfig.Subnet]
-	images            []*seededEntity[vmmcontent.Image]
-	storageContainers []*seededEntity[clustermgmtconfig.StorageContainer]
-	categories        map[string]*categoryRecord
-	vms               map[string]*vmRecord
-	tasks             map[string]*taskRecord
-	pools             map[string]*ipPool
-	domainManager     *seededEntity[prismconfig.DomainManager]
-	creates           map[string]*createAttempt
-	createByTask      map[string]string
+	clusters           []*seededEntity[clustermgmtconfig.Cluster]
+	subnets            []*seededEntity[networkingconfig.Subnet]
+	images             []*seededEntity[vmmcontent.Image]
+	storageContainers  []*seededEntity[clustermgmtconfig.StorageContainer]
+	categories         map[string]*categoryRecord
+	vms                map[string]*vmRecord
+	tasks              map[string]*taskRecord
+	protectionPolicies map[string]*namedObject
+	recoveryPlans      map[string]*namedObject
+	pools              map[string]*ipPool
+	domainManager      *seededEntity[prismconfig.DomainManager]
+	creates            map[string]*createAttempt
+	createByTask       map[string]string
+	// posts remembers a successful create by NTNX-Request-Id so the retry
+	// returns the original object instead of creating a second one.
+	posts map[string]savedPost
+}
+
+// namedObject is a protection policy or recovery plan tracked for leak checks.
+type namedObject struct {
+	Name  string
+	ExtID string
+}
+
+// savedPost is the object a request id already created.
+type savedPost struct {
+	kind  string
+	extID string
+	name  string
 }
 
 func newStore(seed Seed, pcVersion string) (*store, error) {
 	s := &store{
-		categories:   map[string]*categoryRecord{},
-		vms:          map[string]*vmRecord{},
-		tasks:        map[string]*taskRecord{},
-		pools:        map[string]*ipPool{},
-		creates:      map[string]*createAttempt{},
-		createByTask: map[string]string{},
+		categories:         map[string]*categoryRecord{},
+		vms:                map[string]*vmRecord{},
+		tasks:              map[string]*taskRecord{},
+		protectionPolicies: map[string]*namedObject{},
+		recoveryPlans:      map[string]*namedObject{},
+		posts:              map[string]savedPost{},
+		pools:              map[string]*ipPool{},
+		creates:            map[string]*createAttempt{},
+		createByTask:       map[string]string{},
 	}
 	if len(seed.Clusters) == 0 {
 		return nil, fmt.Errorf("seed must contain at least one cluster")
@@ -315,6 +336,22 @@ func (s *store) addCategory(key, value string) *categoryRecord {
 	return rec
 }
 
+func (s *store) rememberPost(requestID, kind, extID, name string) {
+	if requestID == "" {
+		return
+	}
+	s.posts[requestID] = savedPost{kind: kind, extID: extID, name: name}
+}
+
+func (s *store) objectByName(objects map[string]*namedObject, name string) *namedObject {
+	for _, obj := range objects {
+		if obj.Name == name {
+			return obj
+		}
+	}
+	return nil
+}
+
 func (s *store) findCategory(key, value string) *categoryRecord {
 	for _, rec := range s.categories {
 		if *rec.category.Key == key && *rec.category.Value == value {
@@ -331,6 +368,8 @@ type ipPool struct {
 	last      uint32
 	next      uint32
 	used      map[uint32]struct{}
+	// exhausted forces allocate to fail, for IP-pool error injection.
+	exhausted bool
 }
 
 func newIPPool(cidr, start, end string) (*ipPool, error) {
@@ -386,6 +425,9 @@ func uint32ToIP(n uint32) net.IP {
 
 // allocate returns the next free address, scanning the whole range once.
 func (p *ipPool) allocate() (uint32, bool) {
+	if p.exhausted {
+		return 0, false
+	}
 	size := p.last - p.first + 1
 	for i := uint32(0); i < size; i++ {
 		candidate := p.first + (p.next-p.first+i)%size

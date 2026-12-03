@@ -17,6 +17,7 @@ limitations under the License.
 package simulator
 
 import (
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -102,6 +103,10 @@ type completeFn func() (after func(), failMsg string)
 // scheduleTask completes rec after d, either by running complete or, when
 // fault injection selects this task, by failing it.
 func (s *Simulator) scheduleTask(rec *taskRecord, d time.Duration, complete completeFn) {
+	if fault, ok := s.takeTaskFault(ptr.Deref(rec.task.Operation, "")); ok {
+		s.finishInjectedTask(rec, d, complete, fault)
+		return
+	}
 	injected := s.cfg.Faults.TaskFailureEvery > 0 && s.taskSeq.Add(1)%uint64(s.cfg.Faults.TaskFailureEvery) == 0
 	time.AfterFunc(d, func() {
 		var after func()
@@ -194,11 +199,34 @@ func (s *Simulator) ensureCreateTask(attempt *createAttempt) {
 }
 
 func (s *Simulator) failTask(rec *taskRecord, now time.Time, message string) {
-	rec.task.Status = ptr.To(prismconfig.TASKSTATUS_FAILED)
+	group, code := "INTERNAL_ERROR", "SIM-50000"
+	if strings.Contains(message, "pool exhausted") {
+		group, code = "VM_NIC_ADDRESS_POOL_EXHAUSTED", "VMM-30621"
+	}
+	s.failTaskWith(rec, now, group, code, message, "")
+}
+
+// failTaskWith records a FAILED or CANCELED task with the given AppMessage.
+// statusName "CANCELED" selects that terminal status; anything else is FAILED.
+func (s *Simulator) failTaskWith(rec *taskRecord, now time.Time, group, code, message, statusName string) {
+	if group == "" {
+		group = "INTERNAL_ERROR"
+	}
+	if code == "" {
+		code = "SIM-50000"
+	}
+	if message == "" {
+		message = "injected task failure"
+	}
+	status := prismconfig.TASKSTATUS_FAILED
+	if strings.EqualFold(statusName, "CANCELED") || strings.EqualFold(statusName, "CANCELLED") {
+		status = prismconfig.TASKSTATUS_CANCELED
+	}
+	rec.task.Status = ptr.To(status)
 	msg := prismerror.NewAppMessage()
 	msg.Message = ptr.To(message)
-	msg.ErrorGroup = ptr.To("INTERNAL_ERROR")
-	msg.Code = ptr.To("SIM-50000")
+	msg.ErrorGroup = ptr.To(group)
+	msg.Code = ptr.To(code)
 	rec.task.ErrorMessages = []prismerror.AppMessage{*msg}
 	rec.task.LegacyErrorMessage = ptr.To(message)
 	rec.task.CompletedTime = ptr.To(now)

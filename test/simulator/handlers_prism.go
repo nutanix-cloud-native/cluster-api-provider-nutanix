@@ -103,6 +103,23 @@ func (s *Simulator) handleCreateCategory(w http.ResponseWriter, r *http.Request)
 	}
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
+	if requestID := r.Header.Get("NTNX-Request-Id"); requestID != "" {
+		if prev, ok := s.store.posts[requestID]; ok && prev.kind == "category" {
+			rec := s.store.categories[prev.extID]
+			if rec == nil {
+				writeNotFound(w, "category", prev.extID)
+				return
+			}
+			etag := etagFor(rec.version)
+			resp := prismconfig.NewCreateCategoryApiResponse()
+			if err := resp.SetData(cloneWithETag(rec.category, etag)); err != nil {
+				writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+				return
+			}
+			writeJSON(w, http.StatusCreated, etag, resp)
+			return
+		}
+	}
 	if existing := s.store.findCategory(*in.Key, *in.Value); existing != nil {
 		// CAPX treats this phrase, including the "extId:" spelling, as the
 		// list/create race and adopts the existing category.
@@ -111,6 +128,7 @@ func (s *Simulator) handleCreateCategory(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	rec := s.store.addCategory(*in.Key, *in.Value)
+	s.store.rememberPost(r.Header.Get("NTNX-Request-Id"), "category", *rec.category.ExtId, *in.Key+"/"+*in.Value)
 	if in.Description != nil {
 		rec.category.Description = in.Description
 		rec.doc.store(rec.category)
