@@ -32,12 +32,15 @@ import (
 
 func TestRecordInfraError(t *testing.T) {
 	InfraOperationErrors.Reset()
+	InfraOperations.Reset()
 
 	RecordInfraError(ResourceNutanixMachine, OpVMCreate, fmt.Errorf("patch failed: %w", errors.New("timeout")), true)
 	RecordInfraError(ResourceNutanixMachine, OpCategory, &converged.APIError{Kind: converged.ErrRateLimit, Cause: errors.New("429 Too Many Requests")}, false)
 
 	require.Equal(t, 1.0, testutil.ToFloat64(InfraOperationErrors.WithLabelValues(ResourceNutanixMachine, OpVMCreate, OutcomeTerminal, ClassTransport, HTTPStatusNone)))
+	assert.Equal(t, 1.0, testutil.ToFloat64(InfraOperations.WithLabelValues(ResourceNutanixMachine, OpVMCreate, CreateResultError)))
 	assert.Equal(t, 1.0, testutil.ToFloat64(InfraOperationErrors.WithLabelValues(ResourceNutanixMachine, OpCategory, OutcomeRetryable, ClassRateLimit, "429")))
+	assert.Equal(t, 1.0, testutil.ToFloat64(InfraOperations.WithLabelValues(ResourceNutanixMachine, OpCategory, CreateResultError)))
 }
 
 func TestErrorClass(t *testing.T) {
@@ -95,6 +98,31 @@ func TestMachinesFailedGauge(t *testing.T) {
 
 	ClearMachineFailed(ResourceNutanixMachine, ns, name)
 	assert.Equal(t, 0.0, testutil.ToFloat64(MachinesFailed.WithLabelValues(ResourceNutanixMachine, OpVMCreate)))
+}
+
+func TestMachinesReadyGauge(t *testing.T) {
+	MachinesReady.Reset()
+	ns, name := "ns-ready-test", "m-ready-test"
+	readyMachines.Delete(ns + "/" + name)
+
+	RecordMachineReady(ResourceNutanixMachine, ns, name)
+	RecordMachineReady(ResourceNutanixMachine, ns, name)
+	assert.Equal(t, 1.0, testutil.ToFloat64(MachinesReady.WithLabelValues(ResourceNutanixMachine)))
+
+	ClearMachineReady(ResourceNutanixMachine, ns, name)
+	assert.Equal(t, 0.0, testutil.ToFloat64(MachinesReady.WithLabelValues(ResourceNutanixMachine)))
+	ClearMachineReady(ResourceNutanixMachine, ns, name)
+	assert.Equal(t, 0.0, testutil.ToFloat64(MachinesReady.WithLabelValues(ResourceNutanixMachine)))
+}
+
+func TestRecordOperationSuccess(t *testing.T) {
+	InfraOperations.Reset()
+	RecordOperationSuccess(ResourceNutanixMachine, OpPowerOn)
+	RecordOperationSuccess(ResourceNutanixCluster, OpReconcile)
+	assert.Equal(t, 1.0, testutil.ToFloat64(InfraOperations.WithLabelValues(ResourceNutanixMachine, OpPowerOn, CreateResultSuccess)))
+	assert.Equal(t, 1.0, testutil.ToFloat64(InfraOperations.WithLabelValues(ResourceNutanixCluster, OpReconcile, CreateResultSuccess)))
+	RecordOperation(ResourceNutanixMachine, OpPowerOn, "not-a-result")
+	assert.Equal(t, 1.0, testutil.ToFloat64(InfraOperations.WithLabelValues(ResourceNutanixMachine, OpPowerOn, CreateResultError)))
 }
 
 func TestMachinesCreateStuckGauge(t *testing.T) {

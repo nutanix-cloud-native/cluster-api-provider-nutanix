@@ -342,6 +342,7 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 		)
 	}
 	clearVMCreateStuckMetric(rctx.NutanixMachine)
+	clearMachineReadyMetric(rctx.NutanixMachine)
 	log.Info(fmt.Sprintf("Handling deletion of VM: %s", vmName))
 	v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, capiv1beta1.DeletingReason, capiv1beta1.ConditionSeverityInfo, "")
 	v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
@@ -590,6 +591,7 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 	// Compare durable create-start time to wall clock across requeues so a create
 	// loop that never reaches Ready can raise capx_infra_machines_create_stuck.
 	defer func() {
+		refreshMachineReadyMetric(rctx.NutanixMachine)
 		if newlyStuck := refreshVMCreateStuckMetric(rctx.NutanixMachine, nowFunc()); newlyStuck {
 			log.Info("NutanixMachine has not become Ready within the VM create stuck threshold; possible infrastructure issue",
 				"threshold", vmCreateStuckAfter.String(),
@@ -625,7 +627,9 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 			return reconcile.Result{}, err
 		}
 
-		return reconcile.Result{}, nil
+		// Requeue so a controller restart rebuilds capx_infra_machines_ready.
+		// Ready machines otherwise generate no watch events, and the gauge lives in memory.
+		return reconcile.Result{RequeueAfter: 10 * time.Minute}, nil
 	}
 
 	// Make sure Cluster.Status.InfrastructureReady is true
@@ -656,6 +660,7 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 	}
 
 	rctx.PCVersion = pcVersion
+	recordOperationSuccess(capxmetrics.OpPCVersion)
 	log.V(1).Info(fmt.Sprintf("PC version %s", pcVersion))
 
 	// Get project policy annotation and set it on the NutanixMachine object
@@ -676,6 +681,7 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 		}
 		return reconcile.Result{}, errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpProject)
 	if err := r.validateProjectPolicy(rctx, effectiveProject); err != nil {
 		errorMsg := fmt.Errorf("project policy validation failed for VM %s: %w", rctx.Machine.Name, err)
 		if recordAndCheckTerminal(rctx, capxmetrics.OpProjectPolicy, err) {
@@ -683,6 +689,7 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 		}
 		return reconcile.Result{}, errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpProjectPolicy)
 	if effectiveProject != nil {
 		log.V(1).Info(fmt.Sprintf("Effective project ExtID for VM %s: %s", rctx.Machine.Name, *effectiveProject.ExtID))
 	} else {
@@ -703,6 +710,7 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 			}
 			return reconcile.Result{}, errorMsg
 		}
+		recordOperationSuccess(capxmetrics.OpResourceGroup)
 		if resourceGroup != nil {
 			log.V(1).Info(fmt.Sprintf("Resolved resource group %s for VM %s", *resourceGroup.ExtId, rctx.Machine.Name))
 		}
@@ -717,6 +725,7 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 	if vm.ExtId == nil {
 		err := fmt.Errorf("VM %s returned from getOrCreateVM has a nil ExtId", rctx.Machine.Name)
 		log.Error(err, "unexpected nil VM UUID")
+		recordRetryableInfraError(rctx, capxmetrics.OpVMCreate, err)
 		return reconcile.Result{}, err
 	}
 	log.V(1).Info(fmt.Sprintf("Found VM with name: %s, vmUUID: %s", rctx.Machine.Name, *vm.ExtId))
@@ -2036,10 +2045,19 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 	vmName := rctx.Machine.Name
 	convergedClient := rctx.ConvergedClient
 	createStart := time.Now()
+	// observeCreate is false when FindVM adopts a VM this process did not create
+	// on this call. Later reconciles must not add another vm_create success or
+	// duration sample; capx_infra_idempotent_accepts_total records that path.
+	observeCreate := true
 	defer func() {
+		if !observeCreate {
+			return
+		}
 		result := capxmetrics.CreateResultSuccess
 		if retErr != nil {
 			result = capxmetrics.CreateResultError
+		} else {
+			recordOperationSuccess(capxmetrics.OpVMCreate)
 		}
 		capxmetrics.ObserveVMCreateDuration(capxmetrics.ResourceNutanixMachine, result, time.Since(createStart))
 	}()
@@ -2056,11 +2074,13 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		recordRetryableInfraError(rctx, capxmetrics.OpVMLookup, err)
 		return nil, err
 	}
+	recordOperationSuccess(capxmetrics.OpVMLookup)
 
 	// if VM exists
 	if vmFound != nil {
 		log.Info(fmt.Sprintf("vm %s found with UUID %s", ptr.Deref(vmFound.Name, vmName), rctx.NutanixMachine.Status.VmUUID))
 		capxmetrics.RecordIdempotentAccept(capxmetrics.ResourceNutanixMachine, capxmetrics.OpVMCreate, capxmetrics.IdempotentExistingVM)
+		observeCreate = false
 		markVMProvisioned(rctx)
 		return vmFound, nil
 	}
@@ -2080,6 +2100,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		recordRetryableInfraError(rctx, capxmetrics.OpRequestID, err)
 		return nil, err
 	}
+	recordOperationSuccess(capxmetrics.OpRequestID)
 
 	err = r.validateMachineConfig(rctx, effectiveProject, resourceGroup)
 	if err != nil {
@@ -2087,6 +2108,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		rctx.SetFailureStatus(createErrorFailureReason, err)
 		return nil, err
 	}
+	recordOperationSuccess(capxmetrics.OpMachineConfig)
 
 	peUUID, subnetUUIDs, err := r.GetSubnetAndPEUUIDs(rctx, effectiveProject, resourceGroup)
 	if err != nil {
@@ -2095,6 +2117,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		rctx.SetFailureStatus(createErrorFailureReason, err)
 		return nil, err
 	}
+	recordOperationSuccess(capxmetrics.OpSubnetPE)
 
 	// Check if VMProfile is set
 	if rctx.NutanixMachine.Spec.VMProfile != nil {
@@ -2147,6 +2170,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		}
 		return nil, errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpCategory)
 	if err := r.markClusterCategoryCreated(rctx); err != nil {
 		log.Error(err, "failed to mark ClusterCategoryCreatedCondition on NutanixCluster; continuing")
 	}
@@ -2160,6 +2184,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		}
 		return nil, errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpCategory)
 
 	categoryReferences, err := GetPrismReferencesOfCategoryIdentifiersForProject(
 		ctx,
@@ -2174,6 +2199,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		}
 		return nil, errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpCategory)
 	vm.Categories = categoryReferences
 
 	// Set Project in VM Spec before creating VM
@@ -2185,6 +2211,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		}
 		return nil, errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpProjectAssign)
 
 	// Get GPU list
 	gpus, err := services.GetGPUList(ctx, convergedClient, rctx.NutanixMachine.Spec.GPUs, peUUID, rctx.PCVersion)
@@ -2195,6 +2222,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		}
 		return nil, errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpGPU)
 	vm.Gpus = gpus
 
 	disks, cdRoms, err := getDiskList(rctx, peUUID, effectiveProject, resourceGroup)
@@ -2205,6 +2233,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		}
 		return nil, errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpDisk)
 	vm.Disks = disks
 	vm.CdRoms = cdRoms
 
@@ -2214,6 +2243,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
 		return nil, errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpGuestCustomization)
 
 	// Set BootType in VM Spec before creating VM
 	err = r.addBootTypeToVM(rctx, vm)
@@ -2223,6 +2253,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
 		return nil, errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpBootType)
 
 	// Create the actual VM/Machine
 	log.Info(fmt.Sprintf("Creating VM with name %s for cluster %s", vmName, rctx.NutanixCluster.Name))
@@ -2232,7 +2263,9 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 	}
 
 	if vm == nil || vm.ExtId == nil {
-		return nil, fmt.Errorf("created VM %s returned a nil VM or ExtId; will retry to adopt it", vmName)
+		err := fmt.Errorf("created VM %s returned a nil VM or ExtId; will retry to adopt it", vmName)
+		recordRetryableInfraError(rctx, capxmetrics.OpVMCreate, err)
+		return nil, err
 	}
 	vmUuid := *vm.ExtId
 	powerState := "UNKNOWN"
@@ -2252,6 +2285,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		recordRetryableInfraError(rctx, capxmetrics.OpMachinePatch, err)
 		return nil, err
 	}
+	recordOperationSuccess(capxmetrics.OpMachinePatch)
 
 	markVMProvisioned(rctx)
 	return vm, nil
@@ -2347,7 +2381,9 @@ func (r *NutanixMachineReconciler) deployVMFromProfile(rctx *nctx.MachineContext
 	vm := vmCreatedList[0]
 
 	if vm == nil || vm.ExtId == nil {
-		return nil, fmt.Errorf("VM %s deployed from profile %s returned a nil VM or ExtId; will retry to adopt it", vmName, vmProfileUUID)
+		err := fmt.Errorf("VM %s deployed from profile %s returned a nil VM or ExtId; will retry to adopt it", vmName, vmProfileUUID)
+		recordRetryableInfraError(rctx, capxmetrics.OpVMProfile, err)
+		return nil, err
 	}
 	vmUuid := *vm.ExtId
 	powerState := "UNKNOWN"
@@ -2366,6 +2402,7 @@ func (r *NutanixMachineReconciler) deployVMFromProfile(rctx *nctx.MachineContext
 		Status: metav1.ConditionTrue,
 		Reason: capiv1beta1.ProvisionedV1Beta2Reason,
 	})
+	recordOperationSuccess(capxmetrics.OpVMProfile)
 	return vm, nil
 }
 
@@ -2390,6 +2427,7 @@ func (r *NutanixMachineReconciler) addCustomAttributes(rctx *nctx.MachineContext
 		return strings.HasPrefix(attr, vmCustomAttributePrefix4ProviderID)
 	}) {
 		log.V(1).Info(fmt.Sprintf("Custom attributes already present on VM %s, skipping update", vmName))
+		recordOperationSuccess(capxmetrics.OpCustomAttributes)
 		return nil
 	}
 
@@ -2405,6 +2443,7 @@ func (r *NutanixMachineReconciler) addCustomAttributes(rctx *nctx.MachineContext
 		}
 		return errMsg
 	}
+	recordOperationSuccess(capxmetrics.OpCustomAttributes)
 	return nil
 }
 
@@ -2428,6 +2467,7 @@ func (r *NutanixMachineReconciler) getVMProfileForDeploy(rctx *nctx.MachineConte
 		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
 		return nil, "", errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpVMProfile)
 	vmProfileUUID := *vmProfile.ExtId
 	log.Info(fmt.Sprintf("VM profile validated with UUID %s", vmProfileUUID))
 	return vmProfile, vmProfileUUID, nil
@@ -2478,6 +2518,7 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 		}
 		return nil, errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpCategory)
 	if err := r.markClusterCategoryCreated(rctx); err != nil {
 		ctrl.LoggerFrom(ctx).Error(err, "failed to mark ClusterCategoryCreatedCondition on NutanixCluster; continuing")
 	}
@@ -2496,6 +2537,7 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 		}
 		return nil, errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpCategory)
 
 	categoryReferences, err := GetPrismReferencesOfCategoryIdentifiersForProject(
 		ctx,
@@ -2510,6 +2552,7 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 		}
 		return nil, errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpCategory)
 	deployParams.Categories = make([]vmmconfig.CategoryReference, len(categoryReferences))
 	for i, cat := range categoryReferences {
 		deployParams.Categories[i] = vmmconfig.CategoryReference{ExtId: cat.ExtId}
@@ -2525,6 +2568,7 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 		}
 		return nil, err
 	}
+	recordOperationSuccess(capxmetrics.OpDisk)
 	deployParams.Disks = deployDisks
 
 	if err := r.addGuestCustomizationToDeployParams(rctx, deployParams); err != nil {
@@ -2533,6 +2577,7 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
 		return nil, err
 	}
+	recordOperationSuccess(capxmetrics.OpGuestCustomization)
 
 	return deployParams, nil
 }
@@ -2579,6 +2624,7 @@ func (r *NutanixMachineReconciler) buildDeployNicsFromProfile(
 	}
 
 	r.logProfileNicMapping(log, vmProfile, nics)
+	recordOperationSuccess(capxmetrics.OpProfileNIC)
 	return nics, nil
 }
 
@@ -2701,6 +2747,7 @@ func (r *NutanixMachineReconciler) powerOnVM(rctx *nctx.MachineContext, vmUUID, 
 		}
 		return nil, errorMsg
 	}
+	recordOperationSuccess(capxmetrics.OpPowerOn)
 	return vm, nil
 }
 
@@ -2886,6 +2933,7 @@ func getSystemDisk(rctx *nctx.MachineContext, effectiveProject *nctx.ProjectInfo
 		rctx.SetFailureStatus(createErrorFailureReason, err)
 		return nil, err
 	}
+	recordOperationSuccess(capxmetrics.OpImage)
 
 	systemDiskSizeInBytes := rctx.NutanixMachine.Spec.SystemDiskSize.Value()
 	systemDisk, err := services.CreateSystemDiskSpec(*nodeOSImage.ExtId, systemDiskSizeInBytes)
@@ -2926,6 +2974,7 @@ func getBootstrapDisk(rctx *nctx.MachineContext, effectiveProject *nctx.ProjectI
 		rctx.SetFailureStatus(createErrorFailureReason, err)
 		return nil, err
 	}
+	recordOperationSuccess(capxmetrics.OpImage)
 
 	cdRom := vmmconfig.NewCdRom()
 	cdRom.DiskAddress = vmmconfig.NewCdRomAddress()

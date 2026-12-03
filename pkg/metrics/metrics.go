@@ -107,6 +107,17 @@ var knownHTTPStatuses = map[string]struct{}{
 	"500": {}, "502": {}, "503": {}, "504": {},
 }
 
+// InfraOperations counts every recorded infrastructure attempt.
+// result=success is a completed step. result=error is the same attempt that
+// also increments InfraOperationErrors. Labels stay closed: no names or UUIDs.
+var InfraOperations = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "capx_infra_operations_total",
+		Help: "Infrastructure operation attempts observed by CAPX. result is success or error.",
+	},
+	[]string{"resource", "operation", "result"},
+)
+
 // InfraOperationErrors counts failures while CAPX creates or changes Nutanix
 // infrastructure. outcome=terminal means the NutanixMachine was marked failed.
 // outcome=retryable means the same object will be reconciled again.
@@ -130,10 +141,22 @@ var MachinesFailed = prometheus.NewGaugeVec(
 	[]string{"resource", "operation"},
 )
 
+// MachinesReady is the number of NutanixMachines this process currently tracks
+// with Status.Ready=true. Machine names are not labels. After a controller
+// restart the gauge starts at zero until reconciles re-observe Ready machines.
+var MachinesReady = prometheus.NewGaugeVec(
+	prometheus.GaugeOpts{
+		Name: "capx_infra_machines_ready",
+		Help: "NutanixMachines this CAPX process currently tracks as Ready.",
+	},
+	[]string{"resource"},
+)
+
 // MachinesCreateStuck is the number of NutanixMachines this process currently
 // tracks as not Ready for longer than the create-stuck threshold since CAPX
 // stamped vm-create-started-at. Machine names are not labels. After a controller
 // restart the gauge starts at zero until reconciles re-observe stuck machines.
+// A machine in a terminal failure state is not counted as stuck.
 var MachinesCreateStuck = prometheus.NewGaugeVec(
 	prometheus.GaugeOpts{
 		Name: "capx_infra_machines_create_stuck",
@@ -184,11 +207,14 @@ var IdempotentAccepts = prometheus.NewCounterVec(
 
 var failedMachineOps sync.Map    // namespaced name -> operation
 var createStuckMachines sync.Map // namespaced name -> struct{}
+var readyMachines sync.Map       // namespaced name -> struct{}
 
 func init() {
 	metrics.Registry.MustRegister(
+		InfraOperations,
 		InfraOperationErrors,
 		MachinesFailed,
+		MachinesReady,
 		MachinesCreateStuck,
 		VMCreateDuration,
 		PrismTaskDuration,
@@ -215,9 +241,27 @@ func RecordClass(resource, operation, class, httpStatus string, terminal bool) {
 		httpStatus = HTTPStatusNone
 	}
 	InfraOperationErrors.WithLabelValues(resource, operation, outcome, class, httpStatus).Inc()
+	RecordOperation(resource, operation, CreateResultError)
 }
 
-// RecordMachineFailed increments MachinesFailed once per machine key.
+// RecordOperation increments InfraOperations. result must be success or error.
+func RecordOperation(resource, operation, result string) {
+	if result != CreateResultSuccess && result != CreateResultError {
+		result = CreateResultError
+	}
+	InfraOperations.WithLabelValues(resource, operation, result).Inc()
+}
+
+// RecordOperationSuccess increments InfraOperations with result=success.
+func RecordOperationSuccess(resource, operation string) {
+	RecordOperation(resource, operation, CreateResultSuccess)
+}
+
+// MachineFailureAlreadyTracked reports whether this process already counted a terminal failure for the machine.
+func MachineFailureAlreadyTracked(namespace, name string) bool {
+	_, ok := failedMachineOps.Load(namespace + "/" + name)
+	return ok
+}
 func RecordMachineFailed(resource, namespace, name, operation string) {
 	key := namespace + "/" + name
 	if _, loaded := failedMachineOps.LoadOrStore(key, operation); loaded {
@@ -234,6 +278,24 @@ func ClearMachineFailed(resource, namespace, name string) {
 		return
 	}
 	MachinesFailed.WithLabelValues(resource, op.(string)).Dec()
+}
+
+// RecordMachineReady increments MachinesReady once per machine key.
+func RecordMachineReady(resource, namespace, name string) {
+	key := namespace + "/" + name
+	if _, loaded := readyMachines.LoadOrStore(key, struct{}{}); loaded {
+		return
+	}
+	MachinesReady.WithLabelValues(resource).Inc()
+}
+
+// ClearMachineReady decrements MachinesReady when a tracked Ready machine is no longer Ready or is deleted.
+func ClearMachineReady(resource, namespace, name string) {
+	key := namespace + "/" + name
+	if _, ok := readyMachines.LoadAndDelete(key); !ok {
+		return
+	}
+	MachinesReady.WithLabelValues(resource).Dec()
 }
 
 // RecordMachineCreateStuck increments MachinesCreateStuck once per machine key.

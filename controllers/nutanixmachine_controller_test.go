@@ -39,6 +39,9 @@ import (
 	imageModels "github.com/nutanix/ntnx-api-golang-clients/vmm-go-client/v4/models/vmm/v4/content"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -67,6 +70,7 @@ import (
 	mockk8sclient "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/mocks/k8sclient"
 	mocknutanixv3 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/mocks/nutanix"
 	nctx "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/context"
+	capxmetrics "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/metrics"
 )
 
 func TestNutanixMachineReconciler(t *testing.T) {
@@ -3226,6 +3230,21 @@ func TestAddGuestCustomizationNilBootstrapRef(t *testing.T) {
 	require.Error(t, err)
 }
 
+func histogramSampleCount(obs prometheus.Observer) uint64 {
+	writer, ok := obs.(interface{ Write(*dto.Metric) error })
+	if !ok {
+		return 0
+	}
+	var metric dto.Metric
+	if err := writer.Write(&metric); err != nil {
+		return 0
+	}
+	if metric.Histogram == nil || metric.Histogram.SampleCount == nil {
+		return 0
+	}
+	return *metric.Histogram.SampleCount
+}
+
 func TestNutanixMachineReconciler_getOrCreateVM(t *testing.T) {
 	t.Run("should return existing VM when found by UUID", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
@@ -3273,7 +3292,7 @@ func TestNutanixMachineReconciler_getOrCreateVM(t *testing.T) {
 		expectedVm.PowerState = vmmModels.POWERSTATE_ON.Ref()
 		expectedVm.Project = vmmModels.NewProjectReference()
 		expectedVm.Project.ExtId = &testProjectExtID
-		mockConvergedClient.MockVMs.EXPECT().Get(ctx, vmUUID).Return(expectedVm, nil)
+		mockConvergedClient.MockVMs.EXPECT().Get(ctx, vmUUID).Return(expectedVm, nil).Times(2)
 
 		// Create machine context
 		rctx := &nctx.MachineContext{
@@ -3287,14 +3306,34 @@ func TestNutanixMachineReconciler_getOrCreateVM(t *testing.T) {
 		// Create reconciler
 		reconciler := &NutanixMachineReconciler{}
 
-		// Test getOrCreateVM
-		vm, err := reconciler.getOrCreateVM(rctx, &nctx.ProjectInfo{ExtID: &testProjectExtID, Name: ptr.To("test-project")}, nil)
+		successBefore := testutil.ToFloat64(capxmetrics.InfraOperations.WithLabelValues(
+			capxmetrics.ResourceNutanixMachine, capxmetrics.OpVMCreate, capxmetrics.CreateResultSuccess,
+		))
+		idemBefore := testutil.ToFloat64(capxmetrics.IdempotentAccepts.WithLabelValues(
+			capxmetrics.ResourceNutanixMachine, capxmetrics.OpVMCreate, capxmetrics.IdempotentExistingVM,
+		))
+		durationBefore := histogramSampleCount(capxmetrics.VMCreateDuration.WithLabelValues(
+			capxmetrics.ResourceNutanixMachine, capxmetrics.CreateResultSuccess,
+		))
 
-		// Verify results
+		// Two adopts of the same VM must not look like two creates.
+		vm, err := reconciler.getOrCreateVM(rctx, &nctx.ProjectInfo{ExtID: &testProjectExtID, Name: ptr.To("test-project")}, nil)
+		assert.NoError(t, err)
+		_, err = reconciler.getOrCreateVM(rctx, &nctx.ProjectInfo{ExtID: &testProjectExtID, Name: ptr.To("test-project")}, nil)
+
 		assert.NoError(t, err)
 		assert.NotNil(t, vm)
 		assert.Equal(t, vmName, *vm.Name)
 		assert.Equal(t, vmUUID, *vm.ExtId)
+		assert.Equal(t, successBefore, testutil.ToFloat64(capxmetrics.InfraOperations.WithLabelValues(
+			capxmetrics.ResourceNutanixMachine, capxmetrics.OpVMCreate, capxmetrics.CreateResultSuccess,
+		)))
+		assert.Equal(t, idemBefore+2, testutil.ToFloat64(capxmetrics.IdempotentAccepts.WithLabelValues(
+			capxmetrics.ResourceNutanixMachine, capxmetrics.OpVMCreate, capxmetrics.IdempotentExistingVM,
+		)))
+		assert.Equal(t, durationBefore, histogramSampleCount(capxmetrics.VMCreateDuration.WithLabelValues(
+			capxmetrics.ResourceNutanixMachine, capxmetrics.CreateResultSuccess,
+		)))
 	})
 
 	t.Run("should return existing VM when found by name", func(t *testing.T) {

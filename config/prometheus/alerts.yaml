@@ -25,27 +25,32 @@ spec:
             summary: CAPX failed an infrastructure operation
             description: "operation={{ $labels.operation }} class={{ $labels.class }} http_status={{ $labels.http_status }} had terminal errors in the last 15m. The NutanixMachine is marked failed. Inspect status.failureMessage on the machine (the Prism sentence is not a Prometheus label)."
         - alert: CAPXInfraOperationRetrying
-          # Sustained retries mean Prism or the network is still failing and
-          # the same machine is not making progress.
-          expr: sum by (operation, class) (rate(capx_infra_operation_errors_total{outcome="retryable"}[15m])) > 0
-          for: 15m
+          # Sustained retries: at least 5 retryable errors for the same operation
+          # and class inside 15 minutes. A single blip does not page.
+          expr: sum by (operation, class) (increase(capx_infra_operation_errors_total{outcome="retryable"}[15m])) >= 5
           labels:
             severity: warning
           annotations:
             summary: CAPX is still retrying an infrastructure operation
-            description: "operation={{ $labels.operation }} class={{ $labels.class }} has been retrying for 15m. The NutanixMachine is not marked failed yet."
+            description: "operation={{ $labels.operation }} class={{ $labels.class }} had at least 5 retryable errors in 15m. The NutanixMachine is not marked failed yet."
         - alert: CAPXInfraPrismTaskSlow
-          # Prism Wait is slow. Uses the task duration histogram (no task UUID label).
-          expr: histogram_quantile(0.95, sum by (le, operation) (rate(capx_infra_prism_task_duration_seconds_bucket[15m]))) > 120
+          # Prism Wait is slow. Require enough samples so p95 is not a single outlier.
+          expr: |
+            histogram_quantile(0.95, sum by (le, operation) (rate(capx_infra_prism_task_duration_seconds_bucket[15m]))) > 120
+            and
+            sum by (operation) (increase(capx_infra_prism_task_duration_seconds_count[15m])) >= 10
           for: 10m
           labels:
             severity: warning
           annotations:
             summary: CAPX Prism task Wait is slow
-            description: "operation={{ $labels.operation }} p95 Prism Wait over 15m is above 120s. Check Prism Central load and CAPX controller logs."
+            description: "operation={{ $labels.operation }} p95 Prism Wait over 15m is above 120s with at least 10 observations. Check Prism Central load and CAPX controller logs."
         - alert: CAPXInfraVMCreateSlow
           # End-to-end FindVM through VMProvisioned is slow.
-          expr: histogram_quantile(0.95, sum by (le, result) (rate(capx_infra_vm_create_duration_seconds_bucket{result="success"}[15m]))) > 300
+          expr: |
+            histogram_quantile(0.95, sum by (le, result) (rate(capx_infra_vm_create_duration_seconds_bucket{result="success"}[15m]))) > 300
+            and on(result)
+            sum by (result) (increase(capx_infra_vm_create_duration_seconds_count{result="success"}[15m])) >= 10
           for: 10m
           labels:
             severity: warning

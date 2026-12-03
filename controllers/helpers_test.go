@@ -1995,6 +1995,74 @@ func Test_refreshVMCreateStuckMetric(t *testing.T) {
 		assert.False(t, refreshVMCreateStuckMetric(nm, fixedNow))
 		assert.Equal(t, 0.0, testutil.ToFloat64(capxmetrics.MachinesCreateStuck.WithLabelValues(capxmetrics.ResourceNutanixMachine)))
 	})
+
+	t.Run("clears when the machine is terminally failed", func(t *testing.T) {
+		ns, name := "ns-refresh-failed", "m-refresh-failed"
+		capxmetrics.ClearMachineCreateStuck(capxmetrics.ResourceNutanixMachine, ns, name)
+		require.True(t, capxmetrics.RecordMachineCreateStuck(capxmetrics.ResourceNutanixMachine, ns, name))
+		reason := "CreateError"
+		nm := &infrav1.NutanixMachine{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: ns,
+				Annotations: map[string]string{
+					VMCreateStartedAtAnnotation: fixedNow.Add(-20 * time.Minute).Format(time.RFC3339),
+				},
+			},
+			Status: infrav1.NutanixMachineStatus{FailureReason: &reason},
+		}
+		assert.False(t, refreshVMCreateStuckMetric(nm, fixedNow))
+		assert.Equal(t, 0.0, testutil.ToFloat64(capxmetrics.MachinesCreateStuck.WithLabelValues(capxmetrics.ResourceNutanixMachine)))
+	})
+}
+
+func Test_refreshMachineReadyMetric(t *testing.T) {
+	t.Run("counts a Ready machine once", func(t *testing.T) {
+		ns, name := "ns-ready-metric", "m-ready-metric"
+		capxmetrics.MachinesReady.Reset()
+		readyKeyCleanup(ns, name)
+		nm := &infrav1.NutanixMachine{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Status:     infrav1.NutanixMachineStatus{Ready: true},
+		}
+		refreshMachineReadyMetric(nm)
+		refreshMachineReadyMetric(nm)
+		assert.Equal(t, 1.0, testutil.ToFloat64(capxmetrics.MachinesReady.WithLabelValues(capxmetrics.ResourceNutanixMachine)))
+		refreshMachineReadyMetric(&infrav1.NutanixMachine{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}})
+	})
+
+	t.Run("drops the count when the machine is no longer Ready", func(t *testing.T) {
+		ns, name := "ns-ready-clear", "m-ready-clear"
+		capxmetrics.MachinesReady.Reset()
+		readyKeyCleanup(ns, name)
+		nm := &infrav1.NutanixMachine{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Status:     infrav1.NutanixMachineStatus{Ready: true},
+		}
+		refreshMachineReadyMetric(nm)
+		nm.Status.Ready = false
+		refreshMachineReadyMetric(nm)
+		assert.Equal(t, 0.0, testutil.ToFloat64(capxmetrics.MachinesReady.WithLabelValues(capxmetrics.ResourceNutanixMachine)))
+	})
+
+	t.Run("drops the count when the machine is deleting", func(t *testing.T) {
+		ns, name := "ns-ready-delete", "m-ready-delete"
+		capxmetrics.MachinesReady.Reset()
+		readyKeyCleanup(ns, name)
+		now := metav1.Now()
+		nm := &infrav1.NutanixMachine{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, DeletionTimestamp: &now},
+			Status:     infrav1.NutanixMachineStatus{Ready: true},
+		}
+		capxmetrics.RecordMachineReady(capxmetrics.ResourceNutanixMachine, ns, name)
+		refreshMachineReadyMetric(nm)
+		assert.Equal(t, 0.0, testutil.ToFloat64(capxmetrics.MachinesReady.WithLabelValues(capxmetrics.ResourceNutanixMachine)))
+	})
+}
+
+func readyKeyCleanup(ns, name string) {
+	capxmetrics.ClearMachineReady(capxmetrics.ResourceNutanixMachine, ns, name)
+	capxmetrics.MachinesReady.Reset()
 }
 
 func TestNutanixMachineReconciler_ensureVMCreateStartedAt(t *testing.T) {
@@ -2029,7 +2097,10 @@ func TestNutanixMachineReconciler_ensureVMCreateStartedAt(t *testing.T) {
 }
 
 func Test_recordAndCheckTerminal(t *testing.T) {
+	capxmetrics.ClearMachineFailed(capxmetrics.ResourceNutanixMachine, "ns", "m1")
+	capxmetrics.ClearMachineFailed(capxmetrics.ResourceNutanixMachine, "ns", "m2")
 	capxmetrics.InfraOperationErrors.Reset()
+	capxmetrics.InfraOperations.Reset()
 	capxmetrics.MachinesFailed.Reset()
 	rctx := &nctx.MachineContext{
 		NutanixMachine: &infrav1.NutanixMachine{ObjectMeta: metav1.ObjectMeta{Name: "m1", Namespace: "ns"}},
@@ -2040,8 +2111,17 @@ func Test_recordAndCheckTerminal(t *testing.T) {
 	assert.Equal(t, 1.0, testutil.ToFloat64(capxmetrics.InfraOperationErrors.WithLabelValues(
 		capxmetrics.ResourceNutanixMachine, capxmetrics.OpVMCreate, capxmetrics.OutcomeTerminal, capxmetrics.ClassNotFound, capxmetrics.HTTPStatusNone,
 	)))
+	assert.Equal(t, 1.0, testutil.ToFloat64(capxmetrics.InfraOperations.WithLabelValues(
+		capxmetrics.ResourceNutanixMachine, capxmetrics.OpVMCreate, capxmetrics.CreateResultError,
+	)))
 	assert.Equal(t, 1.0, testutil.ToFloat64(capxmetrics.MachinesFailed.WithLabelValues(
 		capxmetrics.ResourceNutanixMachine, capxmetrics.OpVMCreate,
+	)))
+
+	// A second terminal outcome for the same machine must not double-count.
+	require.True(t, recordAndCheckTerminal(rctx, capxmetrics.OpDisk, notFound))
+	assert.Equal(t, 0.0, testutil.ToFloat64(capxmetrics.InfraOperationErrors.WithLabelValues(
+		capxmetrics.ResourceNutanixMachine, capxmetrics.OpDisk, capxmetrics.OutcomeTerminal, capxmetrics.ClassNotFound, capxmetrics.HTTPStatusNone,
 	)))
 
 	rateLimited := &converged.APIError{Kind: converged.ErrRateLimit, Message: "rate limited", Cause: errors.New("429 Too Many Requests")}
@@ -2050,8 +2130,11 @@ func Test_recordAndCheckTerminal(t *testing.T) {
 		capxmetrics.ResourceNutanixMachine, capxmetrics.OpCategory, capxmetrics.OutcomeRetryable, capxmetrics.ClassRateLimit, "429",
 	)))
 
+	other := &nctx.MachineContext{
+		NutanixMachine: &infrav1.NutanixMachine{ObjectMeta: metav1.ObjectMeta{Name: "m2", Namespace: "ns"}},
+	}
 	configErr := services.NewTerminalError("subnet is missing")
-	require.True(t, recordAndCheckTerminal(rctx, capxmetrics.OpMachineConfig, configErr))
+	require.True(t, recordAndCheckTerminal(other, capxmetrics.OpMachineConfig, configErr))
 	assert.Equal(t, 1.0, testutil.ToFloat64(capxmetrics.InfraOperationErrors.WithLabelValues(
 		capxmetrics.ResourceNutanixMachine, capxmetrics.OpMachineConfig, capxmetrics.OutcomeTerminal, capxmetrics.ClassClient, capxmetrics.HTTPStatusNone,
 	)))

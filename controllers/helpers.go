@@ -151,6 +151,12 @@ func resourceIdsEquals(nris1, nris2 []infrav1.NutanixResourceIdentifier) bool {
 // so it is counted as class=client. The Prism sentence stays on
 // status.failureMessage; it is never a Prometheus label.
 func recordInfraOutcome(rctx *nctx.MachineContext, operation string, err error, terminal bool) {
+	// One terminal failure per machine. Inner helpers and the outer wrapper, and a
+	// follow-up reconcile that still has a stale cache, must not double-count.
+	if terminal && rctx != nil && rctx.NutanixMachine != nil &&
+		capxmetrics.MachineFailureAlreadyTracked(rctx.NutanixMachine.Namespace, rctx.NutanixMachine.Name) {
+		return
+	}
 	class := capxmetrics.ErrorClass(err)
 	if services.IsTerminalError(err) {
 		class = capxmetrics.ClassClient
@@ -182,10 +188,16 @@ func recordRetryableInfraError(rctx *nctx.MachineContext, operation string, err 
 	recordInfraOutcome(rctx, operation, err, false)
 }
 
+func recordOperationSuccess(operation string) {
+	capxmetrics.RecordOperationSuccess(capxmetrics.ResourceNutanixMachine, operation)
+}
+
 // recordControllerReconcileError counts a non-machine controller reconcile failure.
-// Those controllers requeue and do not set NutanixMachine failureReason.
+// A nil error is a successful reconcile of that controller. Those controllers
+// requeue and do not set NutanixMachine failureReason.
 func recordControllerReconcileError(resource, operation string, err error) {
 	if err == nil {
+		capxmetrics.RecordOperationSuccess(resource, operation)
 		return
 	}
 	capxmetrics.RecordClass(resource, operation, capxmetrics.ErrorClass(err), capxmetrics.HTTPStatus(err), false)
@@ -212,7 +224,9 @@ func refreshVMCreateStuckMetric(nm *infrav1.NutanixMachine, now time.Time) bool 
 		return false
 	}
 	resource := capxmetrics.ResourceNutanixMachine
-	if nm.Status.Ready {
+	// Terminal failure is not "still creating". Drop the stuck count so the
+	// gauge matches machines that are actually wedged in a retry loop.
+	if nm.Status.Ready || nm.Status.FailureReason != nil || nm.Status.FailureMessage != nil {
 		capxmetrics.ClearMachineCreateStuck(resource, nm.Namespace, nm.Name)
 		return false
 	}
@@ -229,6 +243,27 @@ func clearVMCreateStuckMetric(nm *infrav1.NutanixMachine) {
 		return
 	}
 	capxmetrics.ClearMachineCreateStuck(capxmetrics.ResourceNutanixMachine, nm.Namespace, nm.Name)
+}
+
+// refreshMachineReadyMetric tracks Status.Ready on the Ready gauge.
+// Names are not labels. The gauge is rebuilt as machines reconcile after a restart.
+func refreshMachineReadyMetric(nm *infrav1.NutanixMachine) {
+	if nm == nil {
+		return
+	}
+	resource := capxmetrics.ResourceNutanixMachine
+	if !nm.DeletionTimestamp.IsZero() || !nm.Status.Ready {
+		capxmetrics.ClearMachineReady(resource, nm.Namespace, nm.Name)
+		return
+	}
+	capxmetrics.RecordMachineReady(resource, nm.Namespace, nm.Name)
+}
+
+func clearMachineReadyMetric(nm *infrav1.NutanixMachine) {
+	if nm == nil {
+		return
+	}
+	capxmetrics.ClearMachineReady(capxmetrics.ResourceNutanixMachine, nm.Namespace, nm.Name)
 }
 
 // nowFunc is overridable in unit tests for create-stuck timing.
@@ -724,6 +759,7 @@ func detachVolumeGroupsFromVM(ctx context.Context, client *v4Converged.Client, v
 			recordInfraOutcome(nil, capxmetrics.OpVolumeGroupDetach, err, false)
 			return detachErr
 		}
+		recordOperationSuccess(capxmetrics.OpVolumeGroupDetach)
 		return nil
 	}
 
@@ -861,6 +897,7 @@ func deleteCategoryKeyValuesForProject(ctx context.Context, client *v4Converged.
 			if prismCategory == nil {
 				log.V(1).Info(fmt.Sprintf("Category with value %s in category %s not found. Already deleted?", value, key))
 				capxmetrics.RecordIdempotentAccept(capxmetrics.ResourceNutanixMachine, capxmetrics.OpCategoryDelete, capxmetrics.IdempotentAlreadyAbsent)
+				recordOperationSuccess(capxmetrics.OpCategoryDelete)
 				continue
 			}
 
@@ -874,6 +911,7 @@ func deleteCategoryKeyValuesForProject(ctx context.Context, client *v4Converged.
 				recordInfraOutcome(nil, capxmetrics.OpCategoryDelete, err, false)
 				return nil
 			}
+			recordOperationSuccess(capxmetrics.OpCategoryDelete)
 		}
 	}
 	return nil
