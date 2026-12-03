@@ -23,7 +23,7 @@ Two places looked possible:
 | Cluster deletion | The record is owned by the Cluster and is removed with it. | The annotation disappears only when the parent is deleted. |
 | Query | `kubectl get nmfail` with printer columns. | JSON inside an annotation. |
 
-The annotation approach is implemented on `feat/nutanixmachine-failure-annotation`
+The annotation approach is implemented on `issue/nutanixmachine-failure-annotation`
 for comparison. This branch is the failure-record approach.
 
 ## What is recorded
