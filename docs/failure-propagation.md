@@ -39,7 +39,7 @@ alone. An unchanged document is not patched again.
 | Cluster deletion | The record is owned by the Cluster and is removed with it. | The annotation disappears when the parent is deleted. |
 | Query | `kubectl get nmfail` with printer columns. | `kubectl get machinedeployment -o jsonpath=...` |
 
-The failure-record approach is implemented on `feat/nutanixmachine-failure-record`.
+The failure-record approach is implemented on `issue/nutanixmachine-failure-record`.
 This branch is the annotation approach.
 
 ## What is recorded
