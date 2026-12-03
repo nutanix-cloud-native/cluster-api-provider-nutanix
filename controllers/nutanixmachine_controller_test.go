@@ -8897,3 +8897,43 @@ func ctxWithRequestID() gomock.Matcher {
 		return marker != "" && strings.Contains(fmt.Sprint(c), marker)
 	})
 }
+
+func TestReconcileNormal_readyRestoresMissingProviderID(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	vmUUID := "1c5ed72c-f191-44aa-7f19-9269d6813439"
+
+	ntnxMachine := &infrav1.NutanixMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "cp-1",
+			Namespace: "default",
+		},
+		Status: infrav1.NutanixMachineStatus{
+			Ready:  true,
+			VmUUID: vmUUID,
+		},
+	}
+	machine := &capiv1beta2.Machine{
+		ObjectMeta: metav1.ObjectMeta{Name: "cp-1", Namespace: "default"},
+	}
+	cluster := &capiv1beta2.Cluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "default"},
+		Status: capiv1beta2.ClusterStatus{
+			Initialization: capiv1beta2.ClusterInitializationStatus{
+				InfrastructureProvisioned: ptr.To(true),
+			},
+		},
+	}
+
+	reconciler := &NutanixMachineReconciler{}
+	result, err := reconciler.reconcileNormal(&nctx.MachineContext{
+		Context:        ctx,
+		Cluster:        cluster,
+		Machine:        machine,
+		NutanixMachine: ntnxMachine,
+	})
+
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(ntnxMachine.Spec.ProviderID).To(Equal(GenerateProviderID(vmUUID)))
+	g.Expect(result.RequeueAfter).To(Equal(5 * time.Second))
+}

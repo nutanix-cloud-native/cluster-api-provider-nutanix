@@ -748,6 +748,7 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 
 	log.V(1).Info(fmt.Sprintf("Checking current machine status for machine %s: Status %+v Spec %+v", rctx.NutanixMachine.Name, rctx.NutanixMachine.Status, rctx.NutanixMachine.Spec))
 	if rctx.NutanixMachine.Status.Ready {
+		ensureProviderID(rctx.NutanixMachine, rctx.NutanixMachine.Status.VmUUID)
 		infraReady := rctx.Cluster.Status.Initialization.InfrastructureProvisioned != nil && *rctx.Cluster.Status.Initialization.InfrastructureProvisioned
 		if !infraReady || rctx.Machine.Spec.ProviderID == "" {
 			log.Info("The NutanixMachine is ready, wait for the owner Machine's update.")
