@@ -1,0 +1,95 @@
+# PrometheusRule for CAPX infrastructure telemetry.
+# Not included in config/default: that kustomization leaves ../prometheus commented
+# out because a plain kind cluster does not install Prometheus Operator CRDs.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: capx-infra-alerts
+  namespace: system
+  labels:
+    control-plane: controller-manager
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: capx.infra
+      rules:
+        - alert: CAPXInfraOperationTerminal
+          # increase() is 0 for a series that appears during the window, so a
+          # first terminal failure also matches the raw counter unless that
+          # series already existed 15 minutes ago.
+          expr: |
+            (
+              increase(capx_infra_operation_errors_total{outcome="terminal"}[15m]) > 0
+            )
+            or
+            (
+              capx_infra_operation_errors_total{outcome="terminal"} > 0
+              unless
+              capx_infra_operation_errors_total{outcome="terminal"} offset 15m
+            )
+          labels:
+            severity: warning
+          annotations:
+            summary: CAPX stopped retrying an infrastructure operation
+            description: A NutanixMachine or related object has status.failureReason set. Inspect that status and the controller log. Labels do not contain names, UUIDs, or error text.
+
+        - alert: CAPXInfraOperationRetrying
+          # A 1ms failure limiter can produce five retries in tens of milliseconds.
+          # Any retryable failures sustained for 10 minutes is the signal.
+          expr: |
+            sum by (resource, operation, class) (
+              rate(capx_infra_operation_errors_total{outcome="retryable"}[5m])
+            ) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: CAPX infrastructure operation still failing
+            description: Prism or a local infrastructure step has been failing for 10 minutes and CAPX has not set FailureReason.
+
+        - alert: CAPXInfraVMCreateSlow
+          expr: |
+            histogram_quantile(
+              0.95,
+              sum by (le, result) (
+                rate(capx_infra_vm_create_duration_seconds_bucket{result="success"}[15m])
+              )
+            ) > 300
+            and on (result)
+            sum by (result) (
+              increase(capx_infra_vm_create_duration_seconds_count{result="success"}[15m])
+            ) >= 10
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: VM create attempts are slow
+            description: Successful per-attempt VM creation p95 is above 300 seconds. The 30-minute retry backoff is not included.
+
+        - alert: CAPXInfraPrismTaskSlow
+          expr: |
+            histogram_quantile(
+              0.95,
+              sum by (le, operation) (
+                rate(capx_infra_prism_task_duration_seconds_bucket[15m])
+              )
+            ) > 120
+            and on (operation)
+            sum by (operation) (
+              increase(capx_infra_prism_task_duration_seconds_count[15m])
+            ) >= 10
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Prism tasks are slow
+            description: Terminal Prism task p95 is above 120 seconds for one operation.
+
+        - alert: CAPXInfraVMCreateStuck
+          expr: capx_infra_machines_create_stuck > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: A machine is stuck in infrastructure provisioning
+            description: The machine passed bootstrap, is not Ready, has no FailureReason, and capx.nutanix.com/vm-create-started-at is older than 10 minutes. Time spent waiting for cluster infrastructure or bootstrap data is not counted. A machine in the 30-minute create backoff is included.
