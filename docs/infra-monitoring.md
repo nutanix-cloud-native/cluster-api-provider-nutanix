@@ -1,0 +1,56 @@
+# CAPX infrastructure metrics
+
+CAPX exposes infrastructure telemetry on the controller-runtime registry at `https://:8443/metrics`. Counters and histograms are registered when the process starts. The machine gauges are a custom collector: each scrape lists `NutanixMachine` objects from the informer cache. Reconcile does not increment or decrement those gauges.
+
+Scrape access is the `capx-metrics-reader` ClusterRole (`nonResourceURLs: ["/metrics"]`, verb `get`). The controller ServiceAccount is not granted that role. The Service is `capx-controller-manager-metrics-service` (port `https`). `config/prometheus/monitor.yaml` is a ServiceMonitor and `config/prometheus/alerts.yaml` is a PrometheusRule. Both carry `release: kube-prometheus-stack`. `config/default` leaves `../prometheus` commented out, because a cluster without the Prometheus Operator CRDs cannot apply those objects.
+
+These series are management-cluster aggregates. One CAPX process watches many workload clusters and many Prism Centrals. Per-workload-cluster attribution is not a Prometheus label. NKP Pulse, if added later, collects from the custom resources and publishes through CFS. CAPX does not forward Prometheus series to Pulse.
+
+Labels are a closed set. Names, VM UUIDs, Prism task UUIDs, IP addresses, and error text are not labels. High-cardinality series are not pre-filled with zeros.
+
+## Gauges
+
+`capx_infra_machines_ready` counts machines with `status.ready` true that are not deleting.
+
+`capx_infra_machines_failed` counts machines with `status.failureReason` set, labeled `failure_reason`. The values are `CreateError`, `PowerOnError`, and `other`.
+
+`capx_infra_machines_create_stuck` counts machines that are in infrastructure provisioning and are not making progress. A machine counts only when all of the following are true:
+
+- `capx.nutanix.com/vm-create-started-at` is present and older than 10 minutes. CAPX stamps that annotation once, after `spec.bootstrapRef` is set. `metadata.creationTimestamp` is not the clock.
+- `status.ready` is false, `status.failureReason` and `status.failureMessage` are empty, and `metadata.deletionTimestamp` is empty.
+- The `VMProvisioned` reason is not `ClusterInfrastructureNotReady`, `ControlplaneNotInitialized`, or `BootstrapDataNotReady`.
+
+A machine sitting in the 30-minute `capx.nutanix.com/vm-create-retry-after` backoff is stuck once the start annotation is older than 10 minutes. A controller restart does not reset the clock. The next scrape reads the annotation again.
+
+## Counters and histograms
+
+`capx_infra_operations_total` is labeled `resource`, `operation`, and `result` (`success` or `error`).
+
+`capx_infra_operation_errors_total` adds `outcome` (`terminal` or `retryable`), `class`, and `http_status`. `outcome=terminal` is recorded only when CAPX sets `status.failureReason`. `class` describes the failure. It is not the retry decision. `http_status` comes from `converged.APIError.StatusCode` when that type is present. Kubernetes API errors use `class=k8s_api` and `http_status=none`, including a Kubernetes 409.
+
+`class` is one of `rate_limit`, `internal`, `not_found`, `unauthenticated`, `unauthorized`, `client`, `transport`, `task_failed`, `validation`, `k8s_api`. `task_failed` is an HTTP 200 whose Prism task later failed or was canceled. CreateVm attempts 1 through 3 that arm the 30-minute backoff are `outcome=retryable`. The attempt that sets `FailureReason` is `outcome=terminal`.
+
+The following are not operation errors: an in-progress create poll (`errVMCreationInProgress` for QUEUED, RUNNING, or CANCELING), the delayed reconcile while that backoff is active, and the initial post-boot wait for a NIC address. A `Tasks.Get` failure, including a 404 for a task UUID that disappeared, is an operation error and is not a task state. There is no `state=error`.
+
+`capx_infra_idempotent_accepts_total` is separate from operation results.
+
+- `reason=existing_vm` is recorded only when FindVM returns a VM while `status.vmUUID` is empty and `capx.nutanix.com/vm-creation-task-id` is empty.
+- `reason=already_absent` is recorded only on the initial delete entry when CAPX may submit a delete and the VM is already gone. It is not recorded when CAPX just observed its own deletion task succeed.
+
+`capx_infra_vm_create_duration_seconds` is one CreateVm attempt. The sample is the Prism task's `CompletedTime` minus `CreatedTime` (or `StartedTime` when `CreatedTime` is absent). The 30-minute backoff is not included. The histogram is labeled `result`. Buckets are 5, 10, 20, 30, 45, 60, 90, 120, 180, 240, 300, 450, 600, 900, 1200 seconds. A missing completion timestamp counts the task result and does not record a duration.
+
+`capx_infra_machine_provision_duration_seconds` runs from the start annotation until `status.ready` becomes true, or until `FailureReason` is set. Buckets are 30, 60, 90, 120, 180, 240, 300, 450, 600, 900, 1200, 1800 seconds.
+
+`capx_infra_prism_task_duration_seconds` and `capx_infra_prism_task_results_total` use `state` `succeeded`, `failed`, or `canceled`. Async tasks use the task timestamps. Synchronous `Wait` (power-on) uses wall-clock time around `Wait`. A polled 404 records no duration. Prism task buckets are 1, 2, 5, 10, 20, 30, 60, 90, 120, 180, 300, 600 seconds.
+
+Kubernetes-only reconcilers are not copied onto these series. Their errors stay on `controller_runtime_reconcile_errors_total`. Prism calls use a specific operation (`pc_client_init`, `protection_policy`, `recovery_plan`, and the machine operations below).
+
+## Alerts
+
+`CAPXInfraOperationTerminal` fires when a terminal series increases, or when the series is new in the last 15 minutes. `increase()` alone misses the first sample of a new series.
+
+`CAPXInfraOperationRetrying` fires when the 5-minute rate of `outcome=retryable` stays above zero for 10 minutes.
+
+`CAPXInfraVMCreateSlow` and `CAPXInfraPrismTaskSlow` require 10 observations in 15 minutes and hold for 10 minutes. The VM create alert uses `result=success` only.
+
+`CAPXInfraVMCreateStuck` fires when the stuck gauge stays above zero for 1 minute.
