@@ -46,6 +46,7 @@ const (
 	ResourceNutanixMachine         = "nutanixmachine"
 	ResourceNutanixCluster         = "nutanixcluster"
 	ResourceNutanixMachineTemplate = "nutanixmachinetemplate"
+	ResourceNutanixVirtualHADomain = "nutanixvirtualhadomain"
 
 	OpPCVersion          = "pc_version"
 	OpProject            = "project"

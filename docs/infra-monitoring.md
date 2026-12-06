@@ -43,7 +43,7 @@ The following are not operation errors: an in-progress create poll (`errVMCreati
 
 `capx_infra_prism_task_duration_seconds` and `capx_infra_prism_task_results_total` use `state` `succeeded`, `failed`, or `canceled`. Async tasks use the task timestamps. Synchronous `Wait` (power-on) uses wall-clock time around `Wait`. A polled 404 records no duration. Prism task buckets are 1, 2, 5, 10, 20, 30, 60, 90, 120, 180, 300, 600 seconds.
 
-Kubernetes-only reconcilers are not copied onto these series. Their errors stay on `controller_runtime_reconcile_errors_total`. Prism calls use a specific operation (`pc_client_init`, `protection_policy`, `recovery_plan`, and the machine operations below).
+Kubernetes-only reconcilers are not copied onto these series. Their errors stay on `controller_runtime_reconcile_errors_total`. Prism calls use a specific operation (`pc_client_init`, `protection_policy`, `recovery_plan`, and the machine operations below). `NutanixVirtualHADomain` protection-policy and recovery-plan create, validate, and delete paths use `resource=nutanixvirtualhadomain` with `operation=protection_policy` or `recovery_plan`. Recovery-plan task waits use wall-clock duration because the v3 Wait helper does not return the Prism task struct.
 
 ## Alerts
 
