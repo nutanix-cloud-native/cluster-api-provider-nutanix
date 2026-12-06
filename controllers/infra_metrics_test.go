@@ -20,18 +20,26 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nutanix-cloud-native/prism-go-client/converged"
 	prismModels "github.com/nutanix/ntnx-api-golang-clients/prism-go-client/v4/models/prism/v4/config"
+	vmmconfig "github.com/nutanix/ntnx-api-golang-clients/vmm-go-client/v4/models/vmm/v4/ahv/config"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
+	capiv1beta2 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
 	nctx "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/context"
@@ -66,6 +74,11 @@ func TestCreateAttemptBudgetRecordsRetryableThenTerminalOnce(t *testing.T) {
 	}
 	setInfraFailure(rctx, capxmetrics.OpVMCreate, createErrorFailureReason, taskErr)
 	setInfraFailure(rctx, capxmetrics.OpVMCreate, createErrorFailureReason, taskErr)
+	require.NotNil(t, machine.Status.FailureReason)
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"operation": capxmetrics.OpVMCreate, "outcome": capxmetrics.OutcomeTerminal, "class": capxmetrics.ClassTaskFailed,
+	}))
+	commitPendingInfraFailure(rctx)
 
 	require.NotNil(t, machine.Status.FailureReason)
 	require.Equal(t, createErrorFailureReason, *machine.Status.FailureReason)
@@ -77,6 +90,111 @@ func TestCreateAttemptBudgetRecordsRetryableThenTerminalOnce(t *testing.T) {
 	}))
 	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_machine_provision_duration_seconds", map[string]string{
 		"result": capxmetrics.ResultError,
+	}))
+}
+
+func TestTerminalMetricWaitsForASuccessfulStatusPatch(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, reg)
+	machine := &infrav1.NutanixMachine{}
+	rctx := &nctx.MachineContext{Context: context.Background(), NutanixMachine: machine}
+	createErr := errors.New("prism VM create failed")
+
+	setInfraFailure(rctx, capxmetrics.OpVMCreate, createErrorFailureReason, createErr)
+	require.NotNil(t, machine.Status.FailureReason)
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"operation": capxmetrics.OpVMCreate, "outcome": capxmetrics.OutcomeTerminal,
+	}))
+
+	// The status patch failed, so the API object still has no FailureReason.
+	// The next reconcile must record the failure once, not twice.
+	retry := machine.DeepCopy()
+	retry.Status.FailureReason = nil
+	retry.Status.FailureMessage = nil
+	retryCtx := &nctx.MachineContext{Context: context.Background(), NutanixMachine: retry}
+	setInfraFailure(retryCtx, capxmetrics.OpVMCreate, createErrorFailureReason, createErr)
+	commitPendingInfraFailure(retryCtx)
+	commitPendingInfraFailure(retryCtx)
+
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"operation": capxmetrics.OpVMCreate, "outcome": capxmetrics.OutcomeTerminal,
+	}))
+}
+
+func TestTerminalCreateKeepsTaskWhenIdentityPatchFails(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, reg)
+
+	stored := &infrav1.NutanixMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "m",
+			Namespace: "ns",
+			Annotations: map[string]string{
+				VMCreationTaskIDAnnotation: "task-1",
+			},
+		},
+	}
+	var blockPatch atomic.Bool
+	blockPatch.Store(true)
+	scheme := runtime.NewScheme()
+	require.NoError(t, infrav1.AddToScheme(scheme))
+	require.NoError(t, capiv1beta2.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(stored).
+		WithStatusSubresource(stored).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, client client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if blockPatch.Load() {
+					return errors.New("status patch failed")
+				}
+				return client.Patch(ctx, obj, patch, opts...)
+			},
+			SubResourcePatch: func(ctx context.Context, client client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if blockPatch.Load() {
+					return errors.New("status patch failed")
+				}
+				return client.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
+		}).
+		Build()
+
+	machine := stored.DeepCopy()
+	rctx := &nctx.MachineContext{Context: context.Background(), NutanixMachine: machine}
+	vm := &vmmconfig.Vm{ExtId: ptr.To("f47ac10b-58cc-4372-a567-0e02b2c3d479")}
+	reconciler := &NutanixMachineReconciler{Client: c}
+	pollErr := fmt.Errorf("task task-1 failed: %w", converged.ErrTaskFailed)
+
+	err := reconciler.finishTerminalVMCreate(rctx, vm, pollErr)
+	require.Error(t, err)
+	require.Nil(t, machine.Status.FailureReason)
+	require.Equal(t, "task-1", machine.Annotations[VMCreationTaskIDAnnotation])
+	persisted := &infrav1.NutanixMachine{}
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(stored), persisted))
+	require.Empty(t, persisted.Status.VmUUID)
+	require.Nil(t, persisted.Status.FailureReason)
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"operation": capxmetrics.OpMachinePatch, "outcome": capxmetrics.OutcomeRetryable,
+	}))
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"operation": capxmetrics.OpVMCreate, "outcome": capxmetrics.OutcomeTerminal,
+	}))
+
+	blockPatch.Store(false)
+	// A later reconcile loads the object the failed patch did not update.
+	machine.Status.VmUUID = ""
+	machine.Spec.ProviderID = ""
+	err = reconciler.finishTerminalVMCreate(rctx, vm, pollErr)
+	require.Error(t, err)
+	require.NotNil(t, machine.Status.FailureReason)
+	require.Equal(t, "f47ac10b-58cc-4372-a567-0e02b2c3d479", machine.Status.VmUUID)
+	require.Empty(t, machine.Annotations[VMCreationTaskIDAnnotation])
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(stored), persisted))
+	require.Equal(t, "f47ac10b-58cc-4372-a567-0e02b2c3d479", persisted.Status.VmUUID)
+	commitPendingInfraFailure(rctx)
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"operation": capxmetrics.OpVMCreate, "outcome": capxmetrics.OutcomeTerminal,
 	}))
 }
 

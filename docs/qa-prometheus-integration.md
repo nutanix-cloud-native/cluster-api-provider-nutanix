@@ -34,6 +34,8 @@ After `config/default` namePrefix `capx-`:
 
 The ServiceMonitor authenticates with the Prometheus pod's service account token. That token can scrape `/metrics` only after something binds that ServiceAccount to `capx-metrics-reader`. CAPX ships the ClusterRole and does not ship that binding, because the Prometheus ServiceAccount name is owned by the platform. NKP creates the binding for its Prometheus. Outside NKP, bind the Prometheus ServiceAccount you actually run. The QA account below is a separate identity; a successful scrape with it does not show that the ServiceMonitor's token is authorized.
 
+`insecureSkipVerify: true` is required for this endpoint. controller-runtime generates a self-signed certificate for `:8443` and does not publish that CA. Prometheus cannot verify it with the cluster CA. Skipping verification does not authorize the scrape; the bearer token and `capx-metrics-reader` still do. Do not turn verification on until that serving CA is mounted into Prometheus.
+
 Confirm the running image is the build under test:
 
 ```bash
@@ -93,7 +95,7 @@ Restart the controller pod. The gauges must still match the API. There is no in-
 
 ## 5. Counter and histogram rules
 
-`capx_infra_operations_total` uses `result=success|error`.
+`capx_infra_operations_total` uses `result=success|error`. It is not a success rate for every Prism call. Read the operation table in `docs/infra-monitoring.md` before dividing the two results. `pc_client_init` and `address_assign` have no success sample.
 
 `capx_infra_operation_errors_total` uses `outcome=terminal|retryable`, `class`, and `http_status`.
 
@@ -101,7 +103,7 @@ Restart the controller pod. The gauges must still match the API. There is no in-
 | --- | --- |
 | In-progress create poll (QUEUED/RUNNING/CANCELING) | No `operations_total` increment |
 | Create attempts 1–3 that arm the 30-minute backoff | `class=task_failed`, `outcome=retryable` |
-| Attempt that sets `FailureReason` | `outcome=terminal` once; later reconciles do not add another terminal sample for that machine |
+| Attempt that sets `FailureReason` | `outcome=terminal` once, after the status patch succeeds. A failed status patch does not record it. Later reconciles do not add another terminal sample. |
 | Initial empty-NIC address wait | Not an operation error |
 | Delayed reconcile while create backoff is active | Not an operation error |
 | `Tasks.Get` 404 for a polled task UUID | Operation error; **no** prism duration; **no** `state=error` |

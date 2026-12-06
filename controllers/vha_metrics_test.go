@@ -17,6 +17,7 @@ limitations under the License.
 package controllers
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -56,5 +57,57 @@ func TestVirtualHADomainProtectionPolicyMetrics(t *testing.T) {
 		"resource":  capxmetrics.ResourceNutanixVirtualHADomain,
 		"operation": capxmetrics.OpRecoveryPlan,
 		"state":     capxmetrics.StateSucceeded,
+	}))
+}
+
+func TestRecoveryPlanWaitRecordsSucceededOnly(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, reg)
+
+	recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, 4*time.Second, nil)
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_prism_task_results_total", map[string]string{
+		"operation": capxmetrics.OpRecoveryPlan, "state": capxmetrics.StateSucceeded,
+	}))
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_prism_task_duration_seconds", map[string]string{
+		"operation": capxmetrics.OpRecoveryPlan, "state": capxmetrics.StateSucceeded,
+	}))
+
+	recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, time.Second, errors.New("task task-1 failed: prism error"))
+	recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, time.Second, context.Canceled)
+	recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, time.Second, errors.New("failed to get task status"))
+
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_prism_task_results_total", map[string]string{
+		"operation": capxmetrics.OpRecoveryPlan, "state": capxmetrics.StateFailed,
+	}))
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_prism_task_results_total", map[string]string{
+		"operation": capxmetrics.OpRecoveryPlan, "state": capxmetrics.StateCanceled,
+	}))
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_prism_task_duration_seconds", map[string]string{
+		"operation": capxmetrics.OpRecoveryPlan, "state": capxmetrics.StateFailed,
+	}))
+	require.Equal(t, 3.0, metricValue(t, reg, "capx_infra_operations_total", map[string]string{
+		"resource": capxmetrics.ResourceNutanixVirtualHADomain, "operation": capxmetrics.OpRecoveryPlan, "result": capxmetrics.ResultError,
+	}))
+}
+
+func TestVHADeleteFailuresUseTheirOperation(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, reg)
+
+	noteVHA(capxmetrics.OpProtectionPolicy, errors.New("failed to delete protection policy"))
+	noteVHA(capxmetrics.OpRecoveryPlan, errors.New("failed to delete recovery plan"))
+	noteVHA(capxmetrics.OpCategory, errors.New("failed to delete vHA domain categories"))
+
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"resource": capxmetrics.ResourceNutanixVirtualHADomain, "operation": capxmetrics.OpProtectionPolicy,
+	}))
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"resource": capxmetrics.ResourceNutanixVirtualHADomain, "operation": capxmetrics.OpRecoveryPlan,
+	}))
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"resource": capxmetrics.ResourceNutanixVirtualHADomain, "operation": capxmetrics.OpCategory,
+	}))
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_prism_task_results_total", map[string]string{
+		"operation": capxmetrics.OpRecoveryPlan,
 	}))
 }

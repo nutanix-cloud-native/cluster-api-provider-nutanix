@@ -24,9 +24,24 @@ A machine sitting in the 30-minute `capx.nutanix.com/vm-create-retry-after` back
 
 ## Counters and histograms
 
-`capx_infra_operations_total` is labeled `resource`, `operation`, and `result` (`success` or `error`). One sample is one completed logical step, not one reconcile and not one in-flight task poll. A spec-build step (PC version, project, project policy, resource group, VM lookup, machine config, subnet, category, project assignment, GPU, disk, image, guest customization, boot type, VM profile) records `result=success` only while `status.vmUUID` is empty and `capx.nutanix.com/vm-creation-task-id` is empty. Custom attributes record success when the attribute write itself succeeds. The first identity patch records `operation=machine_patch`. `pc_client_init` is recorded on failure only: it runs at the start of every reconcile and is not a provisioning step. An idempotent accept is not also `result=success`.
+`capx_infra_operations_total` is labeled `resource`, `operation`, and `result` (`success` or `error`). One sample is one completed logical step in the table below, not one Prism HTTP call and not one reconcile. Do not divide `result=success` by the total and call that a Prism success rate. `pc_client_init` has no success sample. An idempotent accept is not also `result=success`. A spec-build success is recorded only while `status.vmUUID` is empty and `capx.nutanix.com/vm-creation-task-id` is empty, so a failure later in that reconcile can be counted when the earlier successful step is not counted again.
 
-`capx_infra_operation_errors_total` adds `outcome` (`terminal` or `retryable`), `class`, and `http_status`. `outcome=terminal` is recorded only when CAPX sets `status.failureReason`. `class` describes the failure. It is not the retry decision. `http_status` comes from `converged.APIError.StatusCode` when that type is present. Kubernetes API errors use `class=k8s_api` and `http_status=none`, including a Kubernetes 409.
+| `operation` | What one sample is |
+| --- | --- |
+| `pc_version`, `project`, `project_policy`, `resource_group`, `machine_config`, `subnet_pe`, `category`, `project_assign`, `gpu`, `disk`, `image`, `guest_customization`, `boot_type`, `vm_profile` | One spec-build step. Success uses the gate above. `category` also counts a vHA category create or delete failure. `subnet_pe` also counts a vHA Prism Element lookup failure. `disk` includes storage-container resolution. |
+| `vm_lookup` | A FindVM that returns no VM during spec build, or a lookup error. A pre-existing VM is `idempotent_accepts{reason=existing_vm}`, not `result=success`. |
+| `vm_create` | One CreateVm attempt. Success when the task succeeds. Attempts 1–3 are retryable errors. The attempt that sets `FailureReason` is terminal, after the status patch succeeds. |
+| `power_on` | The power-on task. A known task failure records the task state. Other wait errors are operation errors. |
+| `vm_delete` | The delete task, plus a delete-path VM lookup, in-progress task lookup, or volume-group detach failure. Those lookup and detach failures are not separate operations. |
+| `machine_patch` | The first persisted VM identity write, or a patch error. |
+| `custom_attributes` | The attribute write API. A VM that already has the attribute is not a sample. |
+| `profile_nic` | A VM-profile NIC failure that sets `FailureReason`. |
+| `address_assign` | An address assignment failure after the initial NIC wait. The initial wait is not a sample. There is no success sample. |
+| `pc_client_init` | A failed Prism client construction. There is no success sample, because this runs at the start of every reconcile. |
+| `protection_policy` | One vHA protection-policy create, validate, or delete. |
+| `recovery_plan` | One vHA recovery-plan create, validate, or delete. A v3 wait records `state=succeeded` only when it returns nil. A task failure, timeout, context cancel, or task-status read error is an operation error and not a task state. |
+
+`capx_infra_operation_errors_total` adds `outcome` (`terminal` or `retryable`), `class`, and `http_status`. `outcome=terminal` is recorded only after the status patch that persists `status.failureReason` succeeds. If that patch fails, the sample is not recorded and the next reconcile records it once. A second reconcile that still has `failureReason` set does not record it again. `class` describes the failure. It is not the retry decision. `http_status` comes from `converged.APIError.StatusCode` when that type is present. Kubernetes API errors use `class=k8s_api` and `http_status=none`, including a Kubernetes 409.
 
 `class` is one of `rate_limit`, `internal`, `not_found`, `unauthenticated`, `unauthorized`, `client`, `transport`, `task_failed`, `validation`, `k8s_api`. `task_failed` is an HTTP 200 whose Prism task later failed or was canceled. CreateVm attempts 1 through 3 that arm the 30-minute backoff are `outcome=retryable`. The attempt that sets `FailureReason` is `outcome=terminal`.
 

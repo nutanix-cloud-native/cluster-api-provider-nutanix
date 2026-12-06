@@ -374,9 +374,12 @@ func (r *NutanixMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	defer func() {
 		if err == nil {
 			// Always attempt to Patch the NutanixMachine object and its status after each reconciliation.
-			if err := patchHelper.Patch(ctx, ntxMachine); err != nil {
-				log.Error(err, "failed to patch NutanixMachine")
-				reterr = kerrors.NewAggregate([]error{reterr, err})
+			if patchErr := patchHelper.Patch(ctx, ntxMachine); patchErr != nil {
+				log.Error(patchErr, "failed to patch NutanixMachine")
+				reterr = kerrors.NewAggregate([]error{reterr, patchErr})
+			} else {
+				// Terminal metrics follow the persisted FailureReason, not the in-memory decision.
+				commitPendingInfraFailure(rctx)
 			}
 			log.V(1).Info(fmt.Sprintf("Patched NutanixMachine. Spec: %+v. Status: %+v.",
 				ntxMachine.Spec, ntxMachine.Status))
@@ -2363,6 +2366,16 @@ func (r *NutanixMachineReconciler) handleFailedVMCreate(rctx *nctx.MachineContex
 	return nil, r.recoverStickyFailedVMCreate(rctx, err)
 }
 
+// finishTerminalVMCreate persists the VM UUID, then marks the create terminal.
+// A failed identity patch is returned as-is. The create task annotation stays, so the
+// next reconcile polls the same task, retries the patch, and can still delete the VM.
+func (r *NutanixMachineReconciler) finishTerminalVMCreate(rctx *nctx.MachineContext, vm *vmmconfig.Vm, pollErr error) error {
+	if err := r.recordVMIdentity(rctx, vm); err != nil {
+		return err
+	}
+	return failTerminalVMCreate(rctx, pollErr)
+}
+
 func failTerminalVMCreate(rctx *nctx.MachineContext, err error) error {
 	clearVMCreationTaskID(rctx.NutanixMachine)
 	observeSettledPrismTask(err)
@@ -2561,11 +2574,9 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 				return polled, nil
 			}
 			if isPrismTaskFailed(pollErr) && services.ClassifyError(pollErr) == services.ClassTerminal {
-				// Record the listed VM so delete can remove it; failureReason stops reconcile.
-				if recordErr := r.recordVMIdentity(rctx, vmFound); recordErr != nil {
-					log.Error(recordErr, "failed to record VM identity after terminal create task failure")
-				}
-				return nil, failTerminalVMCreate(rctx, pollErr)
+				// Delete finds the VM only by the persisted UUID. Do not set FailureReason
+				// until that patch succeeds, or reconcile stops and the VM is left in Prism.
+				return nil, r.finishTerminalVMCreate(rctx, vmFound, pollErr)
 			}
 			if !isVMCreationTaskNotFound(pollErr) && !isPrismTaskFailed(pollErr) {
 				return nil, pollErr

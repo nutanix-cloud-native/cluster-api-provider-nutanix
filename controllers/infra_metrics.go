@@ -47,10 +47,33 @@ func noteInfraAttempt(rctx *nctx.MachineContext, operation string, err error, te
 	}
 }
 
-// setInfraFailure records a terminal attempt once, then stamps FailureReason.
+// setInfraFailure stamps FailureReason when this reconcile is the one that sets it.
+// The terminal sample is held on the context until commitPendingInfraFailure, which
+// runs only after the status patch succeeds. A failed patch leaves the sample
+// unrecorded, so the next reconcile records that same failure once.
 func setInfraFailure(rctx *nctx.MachineContext, operation, reason string, err error) {
-	noteInfraAttempt(rctx, operation, err, true)
+	if rctx == nil || rctx.NutanixMachine == nil || err == nil || isIgnoredInfraRequeue(err) {
+		return
+	}
+	if failureReasonAlreadySet(rctx.NutanixMachine) || rctx.PendingInfraFailure != nil {
+		return
+	}
 	rctx.SetFailureStatus(reason, err)
+	if !failureReasonAlreadySet(rctx.NutanixMachine) {
+		return
+	}
+	rctx.PendingInfraFailure = &nctx.PendingInfraFailure{Operation: operation, Err: err}
+}
+
+// commitPendingInfraFailure records the terminal sample for a FailureReason that was persisted.
+func commitPendingInfraFailure(rctx *nctx.MachineContext) {
+	if rctx == nil || rctx.PendingInfraFailure == nil {
+		return
+	}
+	pending := rctx.PendingInfraFailure
+	rctx.PendingInfraFailure = nil
+	capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixMachine, pending.Operation, pending.Err, true)
+	observeMachineProvision(rctx.NutanixMachine, capxmetrics.ResultError)
 }
 
 func isIgnoredInfraRequeue(err error) bool {
