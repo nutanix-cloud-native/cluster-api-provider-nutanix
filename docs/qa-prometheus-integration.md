@@ -32,6 +32,8 @@ After `config/default` namePrefix `capx-`:
 
 `config/default/kustomization.yaml` leaves `- ../prometheus` commented. A plain kind cluster has no Prometheus Operator CRDs, so those two objects are not installed by `clusterctl init`. The `/metrics` endpoint still exists. On NKP, apply the ServiceMonitor and PrometheusRule after the operator CRDs exist.
 
+The ServiceMonitor authenticates with the Prometheus pod's service account token. That token can scrape `/metrics` only after something binds that ServiceAccount to `capx-metrics-reader`. CAPX ships the ClusterRole and does not ship that binding, because the Prometheus ServiceAccount name is owned by the platform. NKP creates the binding for its Prometheus. Outside NKP, bind the Prometheus ServiceAccount you actually run. The QA account below is a separate identity; a successful scrape with it does not show that the ServiceMonitor's token is authorized.
+
 Confirm the running image is the build under test:
 
 ```bash

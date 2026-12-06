@@ -382,6 +382,7 @@ func (r *NutanixVirtualHADomainReconciler) ensureVHADomainPCResources(
 	// fails reconciliation even after the vHA domain has been marked ready.
 	subnetNames, err := pairVHADomainSubnetsByL2(rctx.Context, rctx.ConvergedClient, failureDomains)
 	if err != nil {
+		noteVHA(capxmetrics.OpSubnetPE, err)
 		return err
 	}
 
@@ -401,7 +402,9 @@ func (r *NutanixVirtualHADomainReconciler) ensureVHADomainPCResources(
 		peUUID, err := services.GetPEUUID(rctx.Context, rctx.ConvergedClient, nil,
 			fd.Spec.PrismElementCluster.Name, fd.Spec.PrismElementCluster.UUID)
 		if err != nil {
-			return fmt.Errorf("failed to get PE UUID for failure domain %s: %w", fd.Name, err)
+			err = fmt.Errorf("failed to get PE UUID for failure domain %s: %w", fd.Name, err)
+			noteVHA(capxmetrics.OpSubnetPE, err)
+			return err
 		}
 		peUUIDs[i] = peUUID
 		peNames[i] = fd.Spec.PrismElementCluster.String()
@@ -409,7 +412,9 @@ func (r *NutanixVirtualHADomainReconciler) ensureVHADomainPCResources(
 
 	azURL, err := getDomainManagerExtId(rctx)
 	if err != nil {
-		return fmt.Errorf("failed to get local availability zone URL: %w", err)
+		err = fmt.Errorf("failed to get local availability zone URL: %w", err)
+		noteVHA(capxmetrics.OpRecoveryPlan, err)
+		return err
 	}
 
 	// Determine the movement groups to reconcile. User-provided group names are
@@ -668,14 +673,18 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainGroupCategories(
 	for i := range failureDomains {
 		categoryVal, err := vhaCategoryValue(rctx.VHADomain.Name, group, i)
 		if err != nil {
-			return nil, fmt.Errorf("movementGroup %s: %w", group, err)
+			err = fmt.Errorf("movementGroup %s: %w", group, err)
+			noteVHA(capxmetrics.OpCategory, err)
+			return nil, err
 		}
 		ci := infrav1.NutanixCategoryIdentifier{
 			Key:   VHADomainDefaultCategoryKey,
 			Value: categoryVal,
 		}
 		if _, err := getOrCreateCategory(rctx.Context, rctx.ConvergedClient, &ci); err != nil {
-			return nil, fmt.Errorf("movementGroup %s: failed to get or create category %s/%s: %w", group, ci.Key, ci.Value, err)
+			err = fmt.Errorf("movementGroup %s: failed to get or create category %s/%s: %w", group, ci.Key, ci.Value, err)
+			noteVHA(capxmetrics.OpCategory, err)
+			return nil, err
 		}
 		categories = append(categories, ci)
 		log.V(1).Info("Ensured vHA category", "group", group, "key", ci.Key, "value", ci.Value)
@@ -720,7 +729,9 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainProtectionPolicy(
 
 	pcExtId, err := getDomainManagerExtId(rctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get Prism Central ExtId: %w", err)
+		err = fmt.Errorf("failed to get Prism Central ExtId: %w", err)
+		noteVHA(capxmetrics.OpProtectionPolicy, err)
+		return nil, err
 	}
 
 	categoryExtIds := make([]string, 0, len(categories))
@@ -730,10 +741,14 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainProtectionPolicy(
 			Value: c.Value,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("failed to get category ExtId for %s/%s: %w", c.Key, c.Value, err)
+			err = fmt.Errorf("failed to get category ExtId for %s/%s: %w", c.Key, c.Value, err)
+			noteVHA(capxmetrics.OpProtectionPolicy, err)
+			return nil, err
 		}
 		if cat.ExtId == nil {
-			return nil, fmt.Errorf("category %s/%s has no ExtId", c.Key, c.Value)
+			err = fmt.Errorf("category %s/%s has no ExtId", c.Key, c.Value)
+			noteVHA(capxmetrics.OpProtectionPolicy, err)
+			return nil, err
 		}
 		categoryExtIds = append(categoryExtIds, *cat.ExtId)
 	}
@@ -824,7 +839,9 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainRecoveryPlan(
 	log := ctrl.LoggerFrom(rctx.Context)
 
 	if len(peUUIDs) != 2 || len(peNames) != 2 {
-		return nil, fmt.Errorf("expected exactly 2 prism elements for the metro to create recovery plan, got %d", len(peUUIDs))
+		err := fmt.Errorf("expected exactly 2 prism elements for the metro to create recovery plan, got %d", len(peUUIDs))
+		noteVHA(capxmetrics.OpRecoveryPlan, err)
+		return nil, err
 	}
 
 	rpName := vhaRecoveryPlanName(rctx.VHADomain.Name, group, primaryIndex)
@@ -846,6 +863,7 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainRecoveryPlan(
 	categoryKey := VHADomainDefaultCategoryKey
 	categoryVal, err := vhaCategoryValue(rctx.VHADomain.Name, group, primaryIndex)
 	if err != nil {
+		noteVHA(capxmetrics.OpRecoveryPlan, err)
 		return nil, err
 	}
 
@@ -951,18 +969,12 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainRecoveryPlan(
 	// v3 Wait does not return the Prism task struct, so duration is wall clock.
 	waitStarted := time.Now()
 	if err := nutanixclient.WaitForTaskToSucceed(rctx.Context, rctx.NutanixClient, taskUUID); err != nil {
-		waited := time.Since(waitStarted)
 		err = enrichTaskErrorWithFailedSubtasks(rctx.Context, rctx.ConvergedClient, taskUUID, err)
 		taskErr := fmt.Errorf("recovery plan %s creation task failed: %w", rpName, err)
-		state := capxmetrics.StateFailed
-		if strings.Contains(taskErr.Error(), "was canceled") {
-			state = capxmetrics.StateCanceled
-		}
-		capxmetrics.Default().ObservePrismTask(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, state, waited, true)
-		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, taskErr, false)
+		recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, time.Since(waitStarted), taskErr)
 		return nil, taskErr
 	}
-	capxmetrics.Default().ObservePrismTask(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, capxmetrics.StateSucceeded, time.Since(waitStarted), true)
+	recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, time.Since(waitStarted), nil)
 	capxmetrics.Default().RecordSuccess(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan)
 
 	log.Info("Recovery plan created successfully", "name", rpName, "uuid", rpUUID)
@@ -1028,13 +1040,11 @@ func (r *NutanixVirtualHADomainReconciler) deleteVHADomainRecoveryPlans(rctx *nc
 					log.V(1).Info("Waiting for recovery plan deletion task", "identifier", rp.DisplayString(), "taskUUID", taskUUID)
 					waitStarted := time.Now()
 					if err := nutanixclient.WaitForTaskToSucceed(rctx.Context, rctx.NutanixClient, taskUUID); err != nil {
-						waited := time.Since(waitStarted)
 						deleteErr := fmt.Errorf("recovery plan %s deletion task failed: %w", rp.DisplayString(), err)
-						capxmetrics.Default().ObservePrismTask(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, capxmetrics.StateFailed, waited, true)
-						capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, deleteErr, false)
+						recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, time.Since(waitStarted), deleteErr)
 						return deleteErr
 					}
-					capxmetrics.Default().ObservePrismTask(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, capxmetrics.StateSucceeded, time.Since(waitStarted), true)
+					recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, time.Since(waitStarted), nil)
 				}
 			}
 			capxmetrics.Default().RecordSuccess(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan)
@@ -1095,7 +1105,9 @@ func (r *NutanixVirtualHADomainReconciler) deleteVHADomainCategories(rctx *nctx.
 	if len(categoryIdentifiers) > 0 {
 		log.Info("Deleting vHA domain categories", "count", len(categoryIdentifiers))
 		if err := deleteCategoryKeyValues(rctx.Context, rctx.ConvergedClient, categoryIdentifiers); err != nil {
-			return fmt.Errorf("failed to delete vHA domain categories: %w", err)
+			err = fmt.Errorf("failed to delete vHA domain categories: %w", err)
+			noteVHA(capxmetrics.OpCategory, err)
+			return err
 		}
 	}
 	return nil
@@ -1271,4 +1283,11 @@ func findRecoveryPlanByName(rctx *nctx.VHADomainContext, name string) (*v3models
 		}
 	}
 	return nil, nil
+}
+
+func noteVHA(operation string, err error) {
+	if err == nil {
+		return
+	}
+	capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, operation, err, false)
 }

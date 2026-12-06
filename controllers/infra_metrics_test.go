@@ -17,6 +17,7 @@ limitations under the License.
 package controllers
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
 
@@ -136,6 +138,84 @@ func TestObserveTerminalPrismTaskIgnoresInProgressAndMissingCompletion(t *testin
 	}))
 	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_vm_create_duration_seconds", map[string]string{
 		"result": capxmetrics.ResultSuccess,
+	}))
+}
+
+func TestFailedCreateTaskIsOneSampleWhenLookupFailsThenSettles(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, reg)
+	created := time.Now().Add(-50 * time.Second)
+	completed := time.Now()
+	task := &prismModels.Task{
+		Status:        ptr.To(prismModels.TASKSTATUS_FAILED),
+		CreatedTime:   &created,
+		CompletedTime: &completed,
+	}
+	pollErr := withPrismTaskSample(fmt.Errorf("failed to create VM m: task task-1 failed: %w", converged.ErrTaskFailed), capxmetrics.OpVMCreate, capxmetrics.ResultError, task)
+
+	// The VM lookup failed and the task annotation is still on the machine.
+	// Re-polling the same task builds another sample and must not record it.
+	_ = withPrismTaskSample(pollErr, capxmetrics.OpVMCreate, capxmetrics.ResultError, task)
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_prism_task_results_total", map[string]string{
+		"operation": capxmetrics.OpVMCreate, "state": capxmetrics.StateFailed,
+	}))
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_vm_create_duration_seconds", map[string]string{
+		"result": capxmetrics.ResultError,
+	}))
+
+	observeSettledPrismTask(pollErr)
+
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_prism_task_results_total", map[string]string{
+		"operation": capxmetrics.OpVMCreate, "state": capxmetrics.StateFailed,
+	}))
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_vm_create_duration_seconds", map[string]string{
+		"result": capxmetrics.ResultError,
+	}))
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_prism_task_duration_seconds", map[string]string{
+		"operation": capxmetrics.OpVMCreate, "state": capxmetrics.StateFailed,
+	}))
+}
+
+func TestV3TaskWaitDoesNotInventATaskState(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, reg)
+
+	recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, 2*time.Second, context.Canceled)
+	recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, time.Second, errors.New("failed to get task"))
+	recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, 3*time.Second, context.DeadlineExceeded)
+
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_prism_task_results_total", map[string]string{
+		"operation": capxmetrics.OpRecoveryPlan, "state": capxmetrics.StateFailed,
+	}))
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_prism_task_results_total", map[string]string{
+		"operation": capxmetrics.OpRecoveryPlan, "state": capxmetrics.StateCanceled,
+	}))
+	require.Equal(t, 3.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"resource": capxmetrics.ResourceNutanixVirtualHADomain, "operation": capxmetrics.OpRecoveryPlan,
+	}))
+
+	recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, 4*time.Second, nil)
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_prism_task_results_total", map[string]string{
+		"operation": capxmetrics.OpRecoveryPlan, "state": capxmetrics.StateSucceeded,
+	}))
+}
+
+func TestCreateStepSuccessSkipsInFlightAndExistingVM(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, reg)
+	building := &infrav1.NutanixMachine{}
+	inFlight := &infrav1.NutanixMachine{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+		VMCreationTaskIDAnnotation: "task-1",
+	}}}
+	created := &infrav1.NutanixMachine{}
+	created.Status.VmUUID = "vm-1"
+
+	recordCreateStepSuccess(&nctx.MachineContext{NutanixMachine: building}, capxmetrics.OpPCVersion)
+	recordCreateStepSuccess(&nctx.MachineContext{NutanixMachine: inFlight}, capxmetrics.OpPCVersion)
+	recordCreateStepSuccess(&nctx.MachineContext{NutanixMachine: created}, capxmetrics.OpPCVersion)
+
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operations_total", map[string]string{
+		"operation": capxmetrics.OpPCVersion, "result": capxmetrics.ResultSuccess,
 	}))
 }
 

@@ -106,3 +106,60 @@ func prismMetricState(status prismModels.TaskStatus) (string, bool) {
 func recordInfraSuccess(operation string) {
 	capxmetrics.Default().RecordSuccess(capxmetrics.ResourceNutanixMachine, operation)
 }
+
+// recordCreateStepSuccess counts one completed spec-build step.
+// Steps that run again while a create task is in flight, or after the VM
+// already exists, are not new logical attempts.
+func recordCreateStepSuccess(rctx *nctx.MachineContext, operation string) {
+	if rctx == nil || rctx.NutanixMachine == nil {
+		return
+	}
+	if rctx.NutanixMachine.Status.VmUUID != "" {
+		return
+	}
+	if rctx.NutanixMachine.Annotations[VMCreationTaskIDAnnotation] != "" {
+		return
+	}
+	recordInfraSuccess(operation)
+}
+
+// prismTaskSample carries a terminal Prism task until CAPX settles it.
+// Observing inside the poll records the same FAILED task again when the next
+// reconcile still has the task annotation.
+type prismTaskSample struct {
+	err       error
+	task      *prismModels.Task
+	operation string
+	result    string
+}
+
+func (e *prismTaskSample) Error() string { return e.err.Error() }
+func (e *prismTaskSample) Unwrap() error { return e.err }
+
+func withPrismTaskSample(err error, operation, result string, task *prismModels.Task) error {
+	if err == nil || task == nil || task.Status == nil {
+		return err
+	}
+	return &prismTaskSample{err: err, task: task, operation: operation, result: result}
+}
+
+func observeSettledPrismTask(err error) {
+	var sample *prismTaskSample
+	if !errors.As(err, &sample) {
+		return
+	}
+	observeTerminalPrismTask(sample.operation, sample.task, sample.result)
+}
+
+// recordV3TaskWait records a v3 WaitForTaskToSucceed result.
+// A nil error is the only signal that the task status was SUCCEEDED.
+// Any error (task FAILED, transport, timeout, or context cancel) does not
+// include the TaskStatus enum, so it is an operation error and not a task state.
+// Callers record operation success themselves when the logical step completes.
+func recordV3TaskWait(resource, operation string, waited time.Duration, err error) {
+	if err == nil {
+		capxmetrics.Default().ObservePrismTask(resource, operation, capxmetrics.StateSucceeded, waited, true)
+		return
+	}
+	capxmetrics.Default().RecordError(resource, operation, err, false)
+}
