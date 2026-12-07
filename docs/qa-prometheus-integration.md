@@ -82,14 +82,15 @@ Forbidden in the scrape text as label values: machine names, cluster names, VM U
 | --- | --- |
 | `capx_infra_machines_ready` | `status.ready=true`, not deleting, no failureReason |
 | `capx_infra_machines_failed{failure_reason=...}` | `status.failureReason` set; label is `CreateError`, `PowerOnError`, or `other` |
-| `capx_infra_machines_create_stuck` | start annotation older than 10 minutes, not Ready, no FailureReason/FailureMessage, not deleting, and VMProvisioned reason is not a pre-bootstrap wait |
+| `capx_infra_machines_create_stuck` | start annotation older than 8 minutes, not Ready, no FailureReason/FailureMessage, not deleting, and VMProvisioned reason is not a pre-bootstrap wait |
 
 Stuck clock:
 
 - Starts when CAPX stamps `capx.nutanix.com/vm-create-started-at` after bootstrap data is available.
 - Does **not** use `metadata.creationTimestamp`.
 - Excludes `ClusterInfrastructureNotReady`, `ControlplaneNotInitialized`, `BootstrapDataNotReady`.
-- A machine in the 30-minute `capx.nutanix.com/vm-create-retry-after` backoff **is** stuck once the start annotation is older than 10 minutes.
+- A machine in the 30-minute `capx.nutanix.com/vm-create-retry-after` backoff **is** stuck once the start annotation is older than 8 minutes.
+- The 8-minute threshold is below a typical MHC `nodeStartupTimeout` of 10 minutes, so the stuck gauge can rise before MHC deletes the Machine.
 
 Restart the controller pod. The gauges must still match the API. There is no in-memory Inc/Dec state to rebuild.
 
@@ -130,7 +131,7 @@ Use a management cluster with this CAPX build and a Prism Central you may create
 | Missing subnet name | Same pattern on `subnet_pe`. |
 | Missing subnet UUID | Terminal `subnet_pe` with `class=not_found` when Prism returns not-found. |
 | Missing image | Terminal `image`. No extra `disk` series for the same failure. |
-| DHCP / task FAILED (HTTP 200) | `class=task_failed`. Attempts 1–3 retryable. Attempt 4 terminal. Create duration samples the failed attempt; backoff time is not in that sample. |
+| DHCP / task FAILED (HTTP 200) | `class=task_failed`. Attempts 1–3 retryable. Attempt 4 terminal. Create duration samples the failed attempt; backoff time is not in that sample. After attempt 1, `CAPXInfraVMCreateRetrying` should fire within about 5 minutes and stay relevant across the 30-minute gap. After attempt 4, `CAPXInfraVMCreateExhausted` fires. |
 | Existing VM adopt | `idempotent_accepts{reason=existing_vm}` once; no extra `vm_create` success or create-duration sample on later reconciles. |
 | Delete when VM already gone | `already_absent` only on the initial allow-submit path. |
 | Power-on failure | `failure_reason=PowerOnError` on the failed gauge. |
@@ -143,6 +144,8 @@ Do not put the Prism failure sentence into a Prometheus label. It belongs on `st
 | --- | --- |
 | `CAPXInfraOperationTerminal` | `increase(...{outcome="terminal"}[15m]) > 0` **or** the series is new (`metric > 0 unless metric offset 15m`) |
 | `CAPXInfraOperationRetrying` | `sum by (resource, operation, class) (rate(...{outcome="retryable"}[5m])) > 0` for 10m |
+| `CAPXInfraVMCreateRetrying` | `increase(...{operation="vm_create",outcome="retryable",class="task_failed"}[35m]) >= 1` for 5m. Covers the sticky CreateVm path (4 attempts, 30m apart) while CAPX is still retrying. Fix Prism Central before attempt 4. |
+| `CAPXInfraVMCreateExhausted` | Terminal `vm_create` sample (same first-sample pattern as OperationTerminal). Fourth CreateVm failure; CAPX set `FailureReason=CreateError`. |
 | `CAPXInfraVMCreateSlow` | success p95 > 300s over 15m, at least 10 success samples, for 10m |
 | `CAPXInfraPrismTaskSlow` | p95 > 120s over 15m, at least 10 samples, for 10m |
 | `CAPXInfraVMCreateStuck` | `capx_infra_machines_create_stuck > 0` for 1m |

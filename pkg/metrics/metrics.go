@@ -39,9 +39,10 @@ const (
 	VMCreateStartedAtAnnotation = "capx.nutanix.com/vm-create-started-at"
 
 	// MachineStuckAfter is how long a machine may sit in infrastructure
-	// provisioning before MachinesCollector reports it stuck. The 30-minute
-	// create-retry backoff counts once this threshold has passed.
-	MachineStuckAfter = 10 * time.Minute
+	// provisioning before MachinesCollector reports it stuck.
+	// Keep this below a typical MHC nodeStartupTimeout of 10 minutes so the stuck
+	// gauge and CAPXInfraVMCreateStuck (for: 1m) can fire before MHC deletes the Machine.
+	MachineStuckAfter = 8 * time.Minute
 
 	ResourceNutanixMachine         = "nutanixmachine"
 	ResourceNutanixCluster         = "nutanixcluster"

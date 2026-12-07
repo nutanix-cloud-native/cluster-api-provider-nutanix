@@ -14,10 +14,6 @@ spec:
       port: https
       scheme: https
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
-      # controller-runtime serves /metrics with its own self-signed cert and does not
-      # publish that CA. The cluster CA would not verify it. Skip verification until
-      # a serving CA is mounted into Prometheus. The bearer token still requires
-      # capx-metrics-reader; skipping TLS verification does not grant authorization.
       tlsConfig:
         insecureSkipVerify: true
   selector:

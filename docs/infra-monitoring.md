@@ -16,11 +16,11 @@ Labels are a closed set. Names, VM UUIDs, Prism task UUIDs, IP addresses, and er
 
 `capx_infra_machines_create_stuck` counts machines that are in infrastructure provisioning and are not making progress. A machine counts only when all of the following are true:
 
-- `capx.nutanix.com/vm-create-started-at` is present and older than 10 minutes. CAPX stamps that annotation once, after `spec.bootstrapRef` is set. `metadata.creationTimestamp` is not the clock.
+- `capx.nutanix.com/vm-create-started-at` is present and older than 8 minutes. CAPX stamps that annotation once, after `spec.bootstrapRef` is set. `metadata.creationTimestamp` is not the clock.
 - `status.ready` is false, `status.failureReason` and `status.failureMessage` are empty, and `metadata.deletionTimestamp` is empty.
 - The `VMProvisioned` reason is not `ClusterInfrastructureNotReady`, `ControlplaneNotInitialized`, or `BootstrapDataNotReady`.
 
-A machine sitting in the 30-minute `capx.nutanix.com/vm-create-retry-after` backoff is stuck once the start annotation is older than 10 minutes. A controller restart does not reset the clock. The next scrape reads the annotation again.
+The threshold is 8 minutes so the stuck gauge and `CAPXInfraVMCreateStuck` (`for: 1m`) can fire before a typical MHC `nodeStartupTimeout` of 10 minutes deletes the Machine. Once MHC deletes, the object leaves the gauge. A machine sitting in the 30-minute `capx.nutanix.com/vm-create-retry-after` backoff is stuck once the start annotation is older than 8 minutes. A controller restart does not reset the clock. The next scrape reads the annotation again.
 
 ## Counters and histograms
 
@@ -64,8 +64,12 @@ Kubernetes-only reconcilers are not copied onto these series. Their errors stay 
 
 `CAPXInfraOperationTerminal` fires when a terminal series increases, or when the series is new in the last 15 minutes. `increase()` alone misses the first sample of a new series.
 
-`CAPXInfraOperationRetrying` fires when the 5-minute rate of `outcome=retryable` stays above zero for 10 minutes.
+`CAPXInfraOperationRetrying` fires when the 5-minute rate of `outcome=retryable` stays above zero for 10 minutes. It does not cover sticky CreateVm failures: those record one sample, then wait 30 minutes, so the 5-minute rate drops to zero between attempts.
+
+`CAPXInfraVMCreateRetrying` fires when there has been at least one retryable `vm_create` `task_failed` sample in the last 35 minutes, held for 5 minutes. That covers the sticky CreateVm path (up to 4 attempts, 30 minutes apart) while CAPX is still retrying, so an admin can fix Prism Central before the fourth failure.
+
+`CAPXInfraVMCreateExhausted` fires when a terminal `vm_create` sample appears. That is the fourth confirmed CreateVm failure. CAPX has set `FailureReason=CreateError` and will not retry automatically.
 
 `CAPXInfraVMCreateSlow` and `CAPXInfraPrismTaskSlow` require 10 observations in 15 minutes and hold for 10 minutes. The VM create alert uses `result=success` only.
 
-`CAPXInfraVMCreateStuck` fires when the stuck gauge stays above zero for 1 minute.
+`CAPXInfraVMCreateStuck` fires when the stuck gauge stays above zero for 1 minute. Machines in the sticky CreateVm backoff are stuck once the start annotation is older than 8 minutes.

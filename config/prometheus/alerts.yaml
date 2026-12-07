@@ -47,6 +47,60 @@ spec:
             summary: CAPX infrastructure operation still failing
             description: Prism or a local infrastructure step has been failing for 10 minutes and CAPX has not set FailureReason.
 
+        # Sticky CreateVm failures record one retryable sample, then wait 30 minutes
+        # before the next attempt (up to 4 attempts). rate([5m]) goes to zero in that
+        # gap, so CAPXInfraOperationRetrying does not cover this path. increase over
+        # longer than the backoff keeps the alert active while CAPX is still retrying.
+        - alert: CAPXInfraVMCreateRetrying
+          expr: |
+            increase(
+              capx_infra_operation_errors_total{
+                resource="nutanixmachine",
+                operation="vm_create",
+                outcome="retryable",
+                class="task_failed"
+              }[35m]
+            ) >= 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: CAPX is retrying Prism VM create after a failed task
+            description: A Prism CreateVm task failed. CAPX waits 30 minutes between attempts and allows up to 4 attempts before setting FailureReason=CreateError. Check Prism Central capacity, networking, image, project policy, and related infrastructure so a later attempt can succeed. Labels do not contain machine names or task UUIDs.
+
+        - alert: CAPXInfraVMCreateExhausted
+          # Fourth confirmed CreateVm failure sets FailureReason. Same first-sample
+          # pattern as CAPXInfraOperationTerminal, scoped to vm_create.
+          expr: |
+            (
+              increase(
+                capx_infra_operation_errors_total{
+                  resource="nutanixmachine",
+                  operation="vm_create",
+                  outcome="terminal"
+                }[15m]
+              ) > 0
+            )
+            or
+            (
+              capx_infra_operation_errors_total{
+                resource="nutanixmachine",
+                operation="vm_create",
+                outcome="terminal"
+              } > 0
+              unless
+              capx_infra_operation_errors_total{
+                resource="nutanixmachine",
+                operation="vm_create",
+                outcome="terminal"
+              } offset 15m
+            )
+          labels:
+            severity: critical
+          annotations:
+            summary: CAPX exhausted Prism VM create retries
+            description: Four CreateVm attempts failed. CAPX set FailureReason=CreateError and will not retry automatically. Fix the Prism Central issue, then remediate or recreate the Machine. Labels do not contain machine names or task UUIDs.
+
         - alert: CAPXInfraVMCreateSlow
           expr: |
             histogram_quantile(
@@ -92,4 +146,4 @@ spec:
             severity: warning
           annotations:
             summary: A machine is stuck in infrastructure provisioning
-            description: The machine passed bootstrap, is not Ready, has no FailureReason, and capx.nutanix.com/vm-create-started-at is older than 10 minutes. Time spent waiting for cluster infrastructure or bootstrap data is not counted. A machine in the 30-minute create backoff is included.
+            description: The machine passed bootstrap, is not Ready, has no FailureReason, and capx.nutanix.com/vm-create-started-at is older than 8 minutes. Time spent waiting for cluster infrastructure or bootstrap data is not counted. A machine in the 30-minute sticky CreateVm backoff after a failed Prism task is included—check CAPXInfraVMCreateRetrying and Prism Central. The 8-minute threshold is below a typical MHC nodeStartupTimeout of 10 minutes so this alert can fire before MHC deletes the Machine.

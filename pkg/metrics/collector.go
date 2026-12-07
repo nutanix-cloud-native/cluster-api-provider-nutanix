@@ -80,7 +80,7 @@ func NewMachinesCollector(reader client.Reader, now func() time.Time) *MachinesC
 		),
 		stuck: prometheus.NewDesc(
 			"capx_infra_machines_create_stuck",
-			"NutanixMachines in infrastructure provisioning longer than 10 minutes, excluding pre-bootstrap waits and terminal failures.",
+			"NutanixMachines in infrastructure provisioning longer than 8 minutes, excluding pre-bootstrap waits and terminal failures.",
 			nil, nil,
 		),
 	}

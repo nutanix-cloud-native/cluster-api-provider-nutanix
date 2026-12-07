@@ -104,9 +104,27 @@ func TestMachineCreateStuckExcludesPreInfraAndTerminal(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "backoff older than 10 minutes is stuck",
+			name: "backoff older than 8 minutes is stuck",
 			edit: func(m *infrav1.NutanixMachine) {
 				m.Annotations = map[string]string{VMCreateStartedAtAnnotation: old}
+			},
+			want: true,
+		},
+		{
+			name: "just under 8 minutes is not stuck",
+			edit: func(m *infrav1.NutanixMachine) {
+				m.Annotations = map[string]string{
+					VMCreateStartedAtAnnotation: now.Add(-7*time.Minute - 59*time.Second).Format(time.RFC3339),
+				}
+			},
+			want: false,
+		},
+		{
+			name: "exactly past 8 minutes is stuck before MHC at 10 minutes",
+			edit: func(m *infrav1.NutanixMachine) {
+				m.Annotations = map[string]string{
+					VMCreateStartedAtAnnotation: now.Add(-8*time.Minute - time.Second).Format(time.RFC3339),
+				}
 			},
 			want: true,
 		},
