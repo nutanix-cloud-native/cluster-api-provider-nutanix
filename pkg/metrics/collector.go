@@ -18,6 +18,8 @@ package metrics
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -27,6 +29,8 @@ import (
 
 	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
 )
+
+var machinesCollectorMu sync.Mutex
 
 const (
 	failureReasonCreate  = "CreateError"
@@ -46,6 +50,7 @@ var preInfraReasons = map[string]struct{}{
 // Reconcile does not increment or decrement these gauges, so a restart or a
 // missed reconcile cannot leak a stuck or failed series.
 type MachinesCollector struct {
+	mu     sync.RWMutex
 	reader client.Reader
 	now    func() time.Time
 
@@ -55,9 +60,26 @@ type MachinesCollector struct {
 }
 
 // RegisterMachinesCollector registers the scrape-time gauge collector.
-// reader must be the manager's cache client.
+// reader must be the manager's cache client. A second call updates that reader
+// and does not register another collector, so unit tests can call runManager more than once.
 func RegisterMachinesCollector(reader client.Reader) error {
-	return crmetrics.Registry.Register(NewMachinesCollector(reader, time.Now))
+	machinesCollectorMu.Lock()
+	defer machinesCollectorMu.Unlock()
+
+	err := crmetrics.Registry.Register(NewMachinesCollector(reader, time.Now))
+	if err == nil {
+		return nil
+	}
+	var alreadyRegistered prometheus.AlreadyRegisteredError
+	if errors.As(err, &alreadyRegistered) {
+		if existing, ok := alreadyRegistered.ExistingCollector.(*MachinesCollector); ok {
+			existing.mu.Lock()
+			existing.reader = reader
+			existing.mu.Unlock()
+			return nil
+		}
+	}
+	return err
 }
 
 // NewMachinesCollector builds a collector. now is injectable for tests.
@@ -95,8 +117,12 @@ func (c *MachinesCollector) Describe(ch chan<- *prometheus.Desc) {
 
 // Collect implements prometheus.Collector.
 func (c *MachinesCollector) Collect(ch chan<- prometheus.Metric) {
+	c.mu.RLock()
+	reader := c.reader
+	c.mu.RUnlock()
+
 	list := &infrav1.NutanixMachineList{}
-	if err := c.reader.List(context.Background(), list); err != nil {
+	if err := reader.List(context.Background(), list); err != nil {
 		ch <- prometheus.NewInvalidMetric(c.ready, err)
 		return
 	}

@@ -27,6 +27,7 @@ import (
 	capiv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1" //nolint:staticcheck // status conditions are still v1beta1
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
 )
@@ -188,6 +189,29 @@ func TestStampVMCreateStartedAtOnce(t *testing.T) {
 	got, ok := ProvisioningStartedAt(machine)
 	require.True(t, ok)
 	require.True(t, got.Equal(first))
+}
+
+func TestRegisterMachinesCollectorIsIdempotent(t *testing.T) {
+	first := fakeClient(t)
+	second := fakeClient(t, machine("ready", func(m *infrav1.NutanixMachine) {
+		m.Status.Ready = true
+	}))
+
+	require.NoError(t, RegisterMachinesCollector(first))
+	require.NoError(t, RegisterMachinesCollector(second))
+
+	families, err := crmetrics.Registry.Gather()
+	require.NoError(t, err)
+	var ready float64
+	for _, family := range families {
+		if family.GetName() != "capx_infra_machines_ready" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			ready = metric.GetGauge().GetValue()
+		}
+	}
+	require.Equal(t, 1.0, ready)
 }
 
 func machine(name string, edit func(*infrav1.NutanixMachine)) *infrav1.NutanixMachine {
