@@ -5,7 +5,7 @@ apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
   name: capx-infra-alerts
-  namespace: system
+  namespace: capx-system
   labels:
     control-plane: controller-manager
     release: kube-prometheus-stack
@@ -147,3 +147,15 @@ spec:
           annotations:
             summary: A machine is stuck in infrastructure provisioning
             description: The machine passed bootstrap, is not Ready, has no FailureReason, and capx.nutanix.com/vm-create-started-at is older than 8 minutes. Time spent waiting for cluster infrastructure or bootstrap data is not counted. A machine in the 30-minute sticky CreateVm backoff after a failed Prism task is included—check CAPXInfraVMCreateRetrying and Prism Central. The 8-minute threshold is below a typical MHC nodeStartupTimeout of 10 minutes so this alert can fire before MHC deletes the Machine.
+
+        # Level alert: terminal/exhausted rules are edge-triggered (increase / first
+        # sample in 15m) and go inactive after that window even while machines still
+        # have FailureReason. This stays firing for the ongoing failed population.
+        - alert: CAPXInfraMachinesFailed
+          expr: sum by (failure_reason) (capx_infra_machines_failed) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: NutanixMachines have status.failureReason set
+            description: One or more NutanixMachines are failed (not deleting). CAPXInfraOperationTerminal and CAPXInfraVMCreateExhausted only fire around the moment FailureReason is set; this alert covers machines that remain failed afterward. Inspect NutanixMachine status and the controller log. Labels do not contain machine names.

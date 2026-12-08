@@ -73,3 +73,5 @@ Kubernetes-only reconcilers are not copied onto these series. Their errors stay 
 `CAPXInfraVMCreateSlow` and `CAPXInfraPrismTaskSlow` require 10 observations in 15 minutes and hold for 10 minutes. The VM create alert uses `result=success` only.
 
 `CAPXInfraVMCreateStuck` fires when the stuck gauge stays above zero for 1 minute. Machines in the sticky CreateVm backoff are stuck once the start annotation is older than 8 minutes.
+
+`CAPXInfraMachinesFailed` fires when `capx_infra_machines_failed` stays above zero for 5 minutes, labeled `failure_reason`. Terminal and exhausted alerts are edge-triggered and clear after the 15-minute window even when machines remain failed; this alert covers that ongoing state.
