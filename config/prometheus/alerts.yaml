@@ -98,8 +98,8 @@ spec:
           labels:
             severity: critical
           annotations:
-            summary: CAPX exhausted Prism VM create retries
-            description: Four CreateVm attempts failed. CAPX set FailureReason=CreateError and will not retry automatically. Fix the Prism Central issue, then remediate or recreate the Machine. Labels do not contain machine names or task UUIDs.
+            summary: CAPX stopped retrying Prism VM create
+            description: A CreateVm attempt failed and CAPX set FailureReason=CreateError. Either the Prism error is non-retryable (for example not enough cores or memory), which fails on the first attempt, or four retryable attempts failed. CAPX will not retry automatically. Fix the Prism Central issue, then remediate or recreate the Machine. Labels do not contain machine names or task UUIDs.
 
         - alert: CAPXInfraVMCreateSlow
           expr: |

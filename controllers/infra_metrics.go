@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"errors"
+	"strconv"
 	"time"
 
 	prismModels "github.com/nutanix/ntnx-api-golang-clients/prism-go-client/v4/models/prism/v4/config"
@@ -38,7 +39,7 @@ func noteInfraAttempt(rctx *nctx.MachineContext, operation string, err error, te
 	if rctx == nil || rctx.NutanixMachine == nil || err == nil || isIgnoredInfraRequeue(err) {
 		return
 	}
-	if terminal && failureReasonAlreadySet(rctx.NutanixMachine) {
+	if terminal && (failureReasonAlreadySet(rctx.NutanixMachine) || !firstTerminalSample(rctx.NutanixMachine)) {
 		return
 	}
 	capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixMachine, operation, err, terminal)
@@ -72,6 +73,11 @@ func commitPendingInfraFailure(rctx *nctx.MachineContext) {
 	}
 	pending := rctx.PendingInfraFailure
 	rctx.PendingInfraFailure = nil
+	// A reconcile that read the machine from a stale cache, before this process's
+	// own FailureReason patch was visible, sets the same FailureReason again.
+	if !firstTerminalSample(rctx.NutanixMachine) {
+		return
+	}
 	capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixMachine, pending.Operation, pending.Err, true)
 	observeMachineProvision(rctx.NutanixMachine, capxmetrics.ResultError)
 }
@@ -88,29 +94,65 @@ func failureReasonAlreadySet(machine *infrav1.NutanixMachine) bool {
 	return machine.Status.FailureReason != nil && *machine.Status.FailureReason != ""
 }
 
+// observeMachineProvision records end-to-end provisioning once per machine.
+// A machine reaches Ready or FailureReason once. A second call comes from a
+// reconcile that read the machine from a stale cache, and is dropped.
 func observeMachineProvision(machine *infrav1.NutanixMachine, result string) {
 	started, ok := capxmetrics.ProvisioningStartedAt(machine)
 	if !ok {
 		return
 	}
+	if !capxmetrics.DefaultLedger().First("provision/" + capxmetrics.ObjectKey(machine)) {
+		return
+	}
 	capxmetrics.Default().ObserveMachineProvision(result, time.Since(started))
+}
+
+// firstTerminalSample reports whether this process has not yet recorded a
+// terminal sample for machine, and marks it. FailureReason is never cleared,
+// so a machine has at most one terminal sample.
+func firstTerminalSample(machine *infrav1.NutanixMachine) bool {
+	return capxmetrics.DefaultLedger().First("terminal/" + capxmetrics.ObjectKey(machine))
+}
+
+// createSubmittedKey names one create attempt of machine. The failure count
+// advances after each failed Prism create task, so the next attempt has a new key.
+func createSubmittedKey(machine *infrav1.NutanixMachine) string {
+	return "create-submitted/" + capxmetrics.ObjectKey(machine) + "/" + strconv.Itoa(vmCreateFailureCount(machine))
+}
+
+// markCreateSubmitted records that this process submitted CreateVm for the
+// current attempt. Spec-build steps that run again before the task annotation
+// is visible in the cache are not new logical attempts.
+func markCreateSubmitted(machine *infrav1.NutanixMachine) {
+	capxmetrics.DefaultLedger().Mark(createSubmittedKey(machine))
 }
 
 // observeTerminalPrismTask records a task that has left the queue.
 // Callers must not use this for QUEUED, RUNNING, CANCELING, or a 404.
-func observeTerminalPrismTask(operation string, task *prismModels.Task, result string) {
+// It returns false when the task is not terminal or this process already
+// recorded it; callers use that to skip the matching operation sample.
+func observeTerminalPrismTask(operation string, task *prismModels.Task, result string) bool {
 	if task == nil || task.Status == nil {
-		return
+		return false
 	}
 	state, ok := prismMetricState(*task.Status)
 	if !ok {
-		return
+		return false
+	}
+	// One Prism task reaches one terminal state. A reconcile that read a stale
+	// machine polls, or resubmits with the same request id and gets back, the
+	// same task: record it once.
+	if task.ExtId != nil && *task.ExtId != "" &&
+		!capxmetrics.DefaultLedger().First("prism-task/"+operation+"/"+*task.ExtId) {
+		return false
 	}
 	duration, hasDuration := capxmetrics.DurationFromTaskTimes(task.CreatedTime, task.StartedTime, task.CompletedTime)
 	capxmetrics.Default().ObservePrismTask(capxmetrics.ResourceNutanixMachine, operation, state, duration, hasDuration)
 	if operation == capxmetrics.OpVMCreate && hasDuration {
 		capxmetrics.Default().ObserveVMCreate(result, duration)
 	}
+	return true
 }
 
 func prismMetricState(status prismModels.TaskStatus) (string, bool) {
@@ -132,7 +174,9 @@ func recordInfraSuccess(operation string) {
 
 // recordCreateStepSuccess counts one completed spec-build step.
 // Steps that run again while a create task is in flight, or after the VM
-// already exists, are not new logical attempts.
+// already exists, are not new logical attempts. The ledger check covers a
+// reconcile that reads the machine from a stale cache, before the task
+// annotation this process wrote is visible.
 func recordCreateStepSuccess(rctx *nctx.MachineContext, operation string) {
 	if rctx == nil || rctx.NutanixMachine == nil {
 		return
@@ -141,6 +185,9 @@ func recordCreateStepSuccess(rctx *nctx.MachineContext, operation string) {
 		return
 	}
 	if rctx.NutanixMachine.Annotations[VMCreationTaskIDAnnotation] != "" {
+		return
+	}
+	if capxmetrics.DefaultLedger().Seen(createSubmittedKey(rctx.NutanixMachine)) {
 		return
 	}
 	recordInfraSuccess(operation)
@@ -166,12 +213,15 @@ func withPrismTaskSample(err error, operation, result string, task *prismModels.
 	return &prismTaskSample{err: err, task: task, operation: operation, result: result}
 }
 
-func observeSettledPrismTask(err error) {
+// observeSettledPrismTask records the terminal task carried by err, if any.
+// It returns false only when err carries a task this process already recorded,
+// so the caller can skip the matching retryable operation sample too.
+func observeSettledPrismTask(err error) bool {
 	var sample *prismTaskSample
 	if !errors.As(err, &sample) {
-		return
+		return true
 	}
-	observeTerminalPrismTask(sample.operation, sample.task, sample.result)
+	return observeTerminalPrismTask(sample.operation, sample.task, sample.result)
 }
 
 // recordV3TaskWait records a v3 WaitForTaskToSucceed result.

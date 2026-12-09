@@ -145,7 +145,7 @@ Do not put the Prism failure sentence into a Prometheus label. It belongs on `st
 | `CAPXInfraOperationTerminal` | `increase(...{outcome="terminal"}[15m]) > 0` **or** the series is new (`metric > 0 unless metric offset 15m`) |
 | `CAPXInfraOperationRetrying` | `sum by (resource, operation, class) (rate(...{outcome="retryable"}[5m])) > 0` for 10m |
 | `CAPXInfraVMCreateRetrying` | `increase(...{operation="vm_create",outcome="retryable",class="task_failed"}[35m]) >= 1` for 5m. Covers the sticky CreateVm path (4 attempts, 30m apart) while CAPX is still retrying. Fix Prism Central before attempt 4. |
-| `CAPXInfraVMCreateExhausted` | Terminal `vm_create` sample (same first-sample pattern as OperationTerminal). Fourth CreateVm failure; CAPX set `FailureReason=CreateError`. |
+| `CAPXInfraVMCreateExhausted` | Terminal `vm_create` sample (same first-sample pattern as OperationTerminal). Fourth CreateVm failure, or the first for a non-retryable Prism error such as not enough cores; CAPX set `FailureReason=CreateError`. |
 | `CAPXInfraVMCreateSlow` | success p95 > 300s over 15m, at least 10 success samples, for 10m |
 | `CAPXInfraPrismTaskSlow` | p95 > 120s over 15m, at least 10 samples, for 10m |
 | `CAPXInfraVMCreateStuck` | `capx_infra_machines_create_stuck > 0` for 1m |

@@ -127,14 +127,16 @@ func Default() *Metrics {
 	return current.Load()
 }
 
-// SwapForTest replaces the process recorder until t finishes.
+// SwapForTest replaces the process recorder and its dedupe ledger until t finishes.
 // Tests that call this must not use t.Parallel.
 func SwapForTest(t testCleaner, reg prometheus.Registerer) *Metrics {
 	t.Helper()
 	replacement := mustRegister(reg)
 	previous := current.Swap(replacement)
+	previousLedger := currentLedger.Swap(NewLedger(time.Now, LedgerTTL))
 	t.Cleanup(func() {
 		current.Store(previous)
+		currentLedger.Store(previousLedger)
 	})
 	return replacement
 }

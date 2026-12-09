@@ -614,8 +614,9 @@ func (r *NutanixMachineReconciler) pollPendingVMDeletion(rctx *nctx.MachineConte
 	switch *task.Status {
 	case prismModels.TASKSTATUS_SUCCEEDED:
 		log.Info(fmt.Sprintf("VM deletion task %s for VM %s succeeded", taskUUID, vmName))
-		observeTerminalPrismTask(capxmetrics.OpVMDelete, task, capxmetrics.ResultSuccess)
-		recordInfraSuccess(capxmetrics.OpVMDelete)
+		if observeTerminalPrismTask(capxmetrics.OpVMDelete, task, capxmetrics.ResultSuccess) {
+			recordInfraSuccess(capxmetrics.OpVMDelete)
+		}
 		clearVMDeletionTaskID(rctx.NutanixMachine)
 		return reconcile.Result{}, true, true, nil
 	case prismModels.TASKSTATUS_CANCELING:
@@ -2497,15 +2498,18 @@ func (r *NutanixMachineReconciler) recoverStickyFailedVMCreate(rctx *nctx.Machin
 	}
 
 	setVMProvisionedTaskFailedCondition(rctx, failureCount, failedVMCreateRetryAfter, createErr)
-	observeSettledPrismTask(createErr)
+	firstTaskSample := observeSettledPrismTask(createErr)
 
 	log.Info("Armed VM create backoff after Prism create task failure; will retry with a new idempotency key",
 		"attempt", failureCount,
 		"maxAttempts", maxFailedVMCreateAttempts,
 		"retryAfter", failedVMCreateRetryAfter.String(),
 		"retryAt", retryAt.UTC().Format(time.RFC3339))
-	// Attempts 1-3 are retryable task failures. The backoff requeue itself is not another attempt.
-	noteInfraAttempt(rctx, capxmetrics.OpVMCreate, createErr, false)
+	// Attempts 1-3 are retryable task failures. The backoff requeue itself is not another attempt,
+	// and neither is a stale-cache reconcile that settles the same failed task again.
+	if firstTaskSample {
+		noteInfraAttempt(rctx, capxmetrics.OpVMCreate, createErr, false)
+	}
 	return &delayedReconcileError{after: failedVMCreateRetryAfter, err: createErr}
 }
 
@@ -2986,6 +2990,7 @@ func createAndWaitForVM(ctx context.Context, rctx *nctx.MachineContext, vm *vmmc
 	// Record the task before the status check. The deferred reconcile patch persists it when
 	// this returns in progress, so the next reconcile can poll the task without CreateAsync.
 	setVMCreationTaskID(rctx.NutanixMachine, taskUUID)
+	markCreateSubmitted(rctx.NutanixMachine)
 
 	// Check the task status a single time instead of blocking in a wait loop. The Operation's
 	// own cached status is not advanced until Wait() runs, so query the task directly.
@@ -3019,8 +3024,9 @@ func createAndWaitForVM(ctx context.Context, rctx *nctx.MachineContext, vm *vmmc
 			return nil, errorMsg
 		}
 		clearVMCreationTaskID(rctx.NutanixMachine)
-		observeTerminalPrismTask(capxmetrics.OpVMCreate, task, capxmetrics.ResultSuccess)
-		recordInfraSuccess(capxmetrics.OpVMCreate)
+		if observeTerminalPrismTask(capxmetrics.OpVMCreate, task, capxmetrics.ResultSuccess) {
+			recordInfraSuccess(capxmetrics.OpVMCreate)
+		}
 		return createdVMs[0], nil
 	case prismModels.TASKSTATUS_CANCELING:
 		// Not terminal. Recovery would clear the request-id and a later
@@ -3089,8 +3095,9 @@ func (r *NutanixMachineReconciler) pollPendingVMCreation(rctx *nctx.MachineConte
 			noteInfraAttempt(rctx, capxmetrics.OpMachinePatch, err, false)
 			return nil, err
 		}
-		observeTerminalPrismTask(capxmetrics.OpVMCreate, task, capxmetrics.ResultSuccess)
-		recordInfraSuccess(capxmetrics.OpVMCreate)
+		if observeTerminalPrismTask(capxmetrics.OpVMCreate, task, capxmetrics.ResultSuccess) {
+			recordInfraSuccess(capxmetrics.OpVMCreate)
+		}
 		return vm, nil
 	case prismModels.TASKSTATUS_CANCELING:
 		log.Info(fmt.Sprintf("VM creation task %s for VM %s is CANCELING; requeueing", taskUUID, vmName))

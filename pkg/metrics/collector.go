@@ -189,19 +189,28 @@ func MachineCreateStuck(machine *infrav1.NutanixMachine, now time.Time) bool {
 }
 
 // StampVMCreateStartedAt records the infrastructure-provisioning start once.
+// A reconcile that reads the object from a stale cache, before the first stamp
+// is visible, reuses the value this process already stamped instead of
+// writing a later time over it.
 func StampVMCreateStartedAt(obj metav1.Object, now time.Time) {
 	if obj == nil {
 		return
 	}
 	annotations := obj.GetAnnotations()
-	if annotations[VMCreateStartedAtAnnotation] != "" {
+	if existing := annotations[VMCreateStartedAtAnnotation]; existing != "" {
+		DefaultLedger().Remember(stampLedgerKey(obj), existing)
 		return
 	}
 	if annotations == nil {
 		annotations = map[string]string{}
 	}
-	annotations[VMCreateStartedAtAnnotation] = now.UTC().Format(time.RFC3339)
+	stamp, _ := DefaultLedger().Remember(stampLedgerKey(obj), now.UTC().Format(time.RFC3339))
+	annotations[VMCreateStartedAtAnnotation] = stamp
 	obj.SetAnnotations(annotations)
+}
+
+func stampLedgerKey(obj metav1.Object) string {
+	return "vm-create-started-at/" + ObjectKey(obj)
 }
 
 // ProvisioningStartedAt parses the start annotation.

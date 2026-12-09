@@ -68,7 +68,19 @@ Kubernetes-only reconcilers are not copied onto these series. Their errors stay 
 
 `CAPXInfraVMCreateRetrying` fires when there has been at least one retryable `vm_create` `task_failed` sample in the last 35 minutes, held for 5 minutes. That covers the sticky CreateVm path (up to 4 attempts, 30 minutes apart) while CAPX is still retrying, so an admin can fix Prism Central before the fourth failure.
 
-`CAPXInfraVMCreateExhausted` fires when a terminal `vm_create` sample appears. That is the fourth confirmed CreateVm failure. CAPX has set `FailureReason=CreateError` and will not retry automatically.
+`CAPXInfraVMCreateExhausted` fires when a terminal `vm_create` sample appears. That is either the fourth confirmed CreateVm failure, or the first one when Prism returns a non-retryable error (for example not enough cores or memory). CAPX has set `FailureReason=CreateError` and will not retry automatically.
+
+### One sample per event
+
+A reconcile can read a `NutanixMachine` from the informer cache before CAPX's own patch to it is visible. That reconcile repeats work CAPX has already done, so it must not record the same samples again. CAPX keeps an in-process ledger (`pkg/metrics/ledger.go`, entries kept for 30 minutes) and records each of the following once:
+
+- a terminal sample and its provision-duration sample: once per machine.
+- a provision-duration sample on success: once per machine.
+- a terminal Prism task state, plus the `vm_create` / `vm_delete` success or retryable failure that follows from it: once per Prism task ID.
+- spec-build step successes: not again once CAPX has submitted CreateVm for the current attempt. The attempt is identified by `capx.nutanix.com/vm-create-failure-count`.
+- `capx.nutanix.com/vm-create-started-at`: a stale reconcile reuses the first stamp and does not write a later time.
+
+The ledger is empty after a restart. That is safe: the cache is synced from the API server, and the persisted FailureReason, Ready, and task annotations cover the same cases.
 
 `CAPXInfraVMCreateSlow` and `CAPXInfraPrismTaskSlow` require 10 observations in 15 minutes and hold for 10 minutes. The VM create alert uses `result=success` only.
 
