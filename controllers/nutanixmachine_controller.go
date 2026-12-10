@@ -623,7 +623,7 @@ func (r *NutanixMachineReconciler) pollPendingVMDeletion(rctx *nctx.MachineConte
 		log.Info(fmt.Sprintf("VM deletion task %s for VM %s is CANCELING; requeueing", taskUUID, vmName))
 		return reconcile.Result{RequeueAfter: 5 * time.Second}, false, false, nil
 	case prismModels.TASKSTATUS_FAILED, prismModels.TASKSTATUS_CANCELED:
-		observeTerminalPrismTask(capxmetrics.OpVMDelete, task, capxmetrics.ResultError)
+		firstTaskSample := observeTerminalPrismTask(capxmetrics.OpVMDelete, task, capxmetrics.ResultError)
 		clearVMDeletionTaskID(rctx.NutanixMachine)
 		var taskErr error
 		if *task.Status == prismModels.TASKSTATUS_CANCELED {
@@ -642,7 +642,11 @@ func (r *NutanixMachineReconciler) pollPendingVMDeletion(rctx *nctx.MachineConte
 			Message: errorMsg.Error(),
 		})
 		// Delete keeps retrying, so this is not terminal even though the task itself failed.
-		noteInfraAttempt(rctx, capxmetrics.OpVMDelete, errorMsg, false)
+		// A stale-cache reconcile, or one whose annotation-clearing patch failed, re-polls
+		// the same failed task: count that Prism failure once.
+		if firstTaskSample {
+			noteInfraAttempt(rctx, capxmetrics.OpVMDelete, errorMsg, false)
+		}
 		return reconcile.Result{}, false, false, errorMsg
 	default:
 		log.Info(fmt.Sprintf("VM deletion task %s for VM %s is %s; requeueing to re-check on a later reconcile", taskUUID, vmName, task.Status.GetName()))
@@ -2346,9 +2350,15 @@ func (r *NutanixMachineReconciler) handleFailedVMCreate(rctx *nctx.MachineContex
 		// The GPU was taken after GetGPUList picked it: wait for one like #826 does
 		// for a GPU list with none free, instead of failing terminally.
 		adopted, adoptErr := r.adoptVMAfterFailedCreate(rctx, err, projectExtID)
-		if adoptErr != nil || adopted != nil {
-			return adopted, adoptErr
+		if adoptErr != nil {
+			// The task annotation stays. The next poll must not record another sample.
+			return nil, adoptErr
 		}
+		if adopted != nil {
+			observeSettledPrismTask(err)
+			return adopted, nil
+		}
+		// recoverNoAvailableGPUs settles the failed task once its patch drops the task id.
 		return nil, r.recoverNoAvailableGPUs(rctx, fmt.Errorf("%w: %w", services.ErrNoAvailableGPUs, err), createErrorFailureReason, true)
 	}
 	switch services.ClassifyError(err) {
@@ -2904,6 +2914,9 @@ func (r *NutanixMachineReconciler) recoverNoAvailableGPUs(rctx *nctx.MachineCont
 		}
 		terminalErr := fmt.Errorf("no available GPUs after %d attempts; not retrying: %w", failureCount, gpuErr)
 		setNoAvailableGPUsCondition(rctx, failureCount, 0, terminalErr)
+		if settleCreate {
+			observeSettledPrismTask(gpuErr)
+		}
 		setInfraFailure(rctx, capxmetrics.OpGPU, failureReason, terminalErr)
 		log.Info("GPU wait exhausted retries; set failureReason",
 			"attempts", failureCount,
@@ -2916,12 +2929,20 @@ func (r *NutanixMachineReconciler) recoverNoAvailableGPUs(rctx *nctx.MachineCont
 		return fmt.Errorf("failed to persist GPU wait backoff: %w (gpu error: %v)", persistErr, gpuErr)
 	}
 	setNoAvailableGPUsCondition(rctx, failureCount, gpuWaitRetryAfter, gpuErr)
+	firstSample := true
+	if settleCreate {
+		// The failed create task was dropped in the patch above. A stale-cache reconcile
+		// that re-polls that same task must not count another GPU attempt.
+		firstSample = observeSettledPrismTask(gpuErr)
+	}
 	log.Info("Armed GPU wait backoff after no available GPUs; will retry",
 		"attempt", failureCount,
 		"maxAttempts", maxGPUWaitAttempts,
 		"retryAfter", gpuWaitRetryAfter.String(),
 		"retryAt", retryAt.UTC().Format(time.RFC3339))
-	noteInfraAttempt(rctx, capxmetrics.OpGPU, gpuErr, false)
+	if firstSample {
+		noteInfraAttempt(rctx, capxmetrics.OpGPU, gpuErr, false)
+	}
 	return &delayedReconcileError{after: gpuWaitRetryAfter, err: gpuErr}
 }
 
