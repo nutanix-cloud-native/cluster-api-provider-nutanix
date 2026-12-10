@@ -144,8 +144,10 @@ func collectFailedSubtaskMessages(ctx context.Context, client *v4Converged.Clien
 	return w.children, w.msgs
 }
 
+// walk is bounded by depth and fetch count, not by maxSubtaskMessages: a terminal
+// code on a later subtask must still reach classification after the message cap.
 func (w *subtaskWalk) walk(ctx context.Context, client *v4Converged.Client, parentTaskUUID string, depth int) {
-	if ctx.Err() != nil || parentTaskUUID == "" || depth >= maxSubtaskDepth || w.full() {
+	if ctx.Err() != nil || parentTaskUUID == "" || depth >= maxSubtaskDepth {
 		return
 	}
 	if _, seen := w.visited[parentTaskUUID]; seen {
@@ -171,7 +173,7 @@ func (w *subtaskWalk) walk(ctx context.Context, client *v4Converged.Client, pare
 	}
 
 	for i := range children {
-		if ctx.Err() != nil || w.full() {
+		if ctx.Err() != nil {
 			return
 		}
 		child := children[i]
@@ -195,32 +197,26 @@ func (w *subtaskWalk) walk(ctx context.Context, client *v4Converged.Client, pare
 }
 
 func (w *subtaskWalk) allowFetch() bool {
-	return w.fetched < maxSubtasksFetched && !w.full()
+	return w.fetched < maxSubtasksFetched
 }
 
 func (w *subtaskWalk) full() bool {
 	return len(w.msgs) >= maxSubtaskMessages || len(w.seenMsgs) >= maxSubtaskMessages
 }
 
-// addTask records a failed task's messages/codes that have not already been seen.
+// addTask records a failed task's codes that have not already been seen, and its
+// unseen messages until maxSubtaskMessages is reached.
 func (w *subtaskWalk) addTask(task *prismModels.Task) (string, bool) {
-	if w.full() {
-		return "", false
-	}
-
 	var fresh []string
 	var hadMessage bool
 	for _, pm := range prismMessagesFromTask(task) {
-		if w.full() {
-			break
-		}
 		if pm.Code != "" {
 			if _, ok := w.seenCode[pm.Code]; !ok {
 				w.seenCode[pm.Code] = struct{}{}
 				w.children = append(w.children, pm)
 			}
 		}
-		if pm.Message == "" {
+		if pm.Message == "" || w.full() {
 			continue
 		}
 		hadMessage = true
@@ -246,7 +242,7 @@ func (w *subtaskWalk) addTask(task *prismModels.Task) (string, bool) {
 		}
 	}
 	if len(fresh) == 0 {
-		if hadMessage {
+		if hadMessage || w.full() {
 			return "", false
 		}
 		const placeholder = "no error message provided"
@@ -345,14 +341,16 @@ func taskOperation(task *prismModels.Task) string {
 }
 
 // isRetryableAPIError reports whether err should be retried (requeued) rather
-// than stamped as a terminal failure. Only ClassRetriable and ClassUnknown
-// retry; ClassAccepted and ClassTerminal do not.
+// than stamped as a terminal failure. Only ClassTerminal is not retried.
+// ClassAccepted (e.g. category already exists, VM ETag not modified) retries so
+// the next reconcile re-reads the state Prism says is already in place; callers
+// that can confirm that state directly (VM create) classify the error themselves.
 func isRetryableAPIError(err error) bool {
 	if err == nil {
 		return false
 	}
 	switch services.ClassifyError(err) {
-	case services.ClassRetriable, services.ClassUnknown:
+	case services.ClassRetriable, services.ClassUnknown, services.ClassAccepted:
 		return true
 	default:
 		return false

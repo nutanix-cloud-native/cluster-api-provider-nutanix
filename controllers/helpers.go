@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -1035,23 +1034,9 @@ func getOrCreateCategoryForProject(
 			ProjectExtId: category.ProjectExtId,
 		})
 		if err != nil {
-			// Prism returns this when the key-value was created between List and Create.
-			// The response has no category body; the existing extId is only in the message:
-			// "400 InvalidArgument: Operation failed as a category with the provided key and value already exists with extId: <extId>"
-			extID, alreadyExists, parseErr := existingCategoryExtID(err)
-			if parseErr != nil {
-				return nil, parseErr
-			}
-			if alreadyExists {
-				log.V(1).Info(fmt.Sprintf("Category with key %s and value %s already exists.", categoryIdentifier.Key, categoryIdentifier.Value))
-				if prismCategory != nil && prismCategory.ExtId != nil {
-					return prismCategory, nil
-				}
-				if extID == "" {
-					return nil, fmt.Errorf("category with key %s and value %s already exists, but the error did not include an extId: %w", categoryIdentifier.Key, categoryIdentifier.Value, err)
-				}
-				category.ExtId = ptr.To(extID)
-				return category, nil
+			if services.IsAcceptedError(err) {
+				// The key-value was created between List and Create.
+				return adoptExistingCategory(ctx, client, categoryIdentifier, projectExtID, err)
 			}
 			errorMsg := fmt.Errorf("failed to create category with key %s and value %s. error: %w", categoryIdentifier.Key, categoryIdentifier.Value, err)
 			log.Error(errorMsg, "failed to create category")
@@ -1061,25 +1046,30 @@ func getOrCreateCategoryForProject(
 	return prismCategory, nil
 }
 
-const categoryAlreadyExistsMessage = "category with the provided key and value already exists"
-
-const categoryAlreadyExistsExtIDPattern = `already exists with extId:\s*(\S+)`
-
-// existingCategoryExtID reports whether err is Prism's "category already exists"
-// response and, when present, the extId embedded in that message.
-func existingCategoryExtID(err error) (string, bool, error) {
-	if err == nil || !strings.Contains(err.Error(), categoryAlreadyExistsMessage) {
-		return "", false, nil
+// adoptExistingCategory confirms an Accepted category Create (the key-value already
+// exists) by re-reading it, the same policy as an Accepted VM create: adopt what Prism
+// returns, otherwise fail terminally. The extId comes from the re-read Category, never
+// from the error text.
+func adoptExistingCategory(
+	ctx context.Context,
+	client *v4Converged.Client,
+	categoryIdentifier *infrav1.NutanixCategoryIdentifier,
+	projectExtID *string,
+	createErr error,
+) (*prismModels.Category, error) {
+	log := ctrl.LoggerFrom(ctx)
+	categories, err := getCategories(ctx, client, categoryIdentifier.Key, categoryIdentifier.Value)
+	if err != nil {
+		return nil, fmt.Errorf("category with key %s and value %s already exists, but re-reading it failed: %w", categoryIdentifier.Key, categoryIdentifier.Value, err)
 	}
-	re, compileErr := regexp.Compile(categoryAlreadyExistsExtIDPattern)
-	if compileErr != nil {
-		return "", false, fmt.Errorf("failed to compile category already-exists regex: %w", compileErr)
+	existing := getCategoryForProject(categories, projectExtID)
+	if existing == nil || existing.ExtId == nil {
+		return nil, services.NewTerminalError(fmt.Sprintf(
+			"category with key %s and value %s already exists, but no category usable for this project was found: %v",
+			categoryIdentifier.Key, categoryIdentifier.Value, createErr))
 	}
-	matches := re.FindStringSubmatch(err.Error())
-	if len(matches) < 2 {
-		return "", true, nil
-	}
-	return strings.TrimRight(matches[1], ".,;"), true, nil
+	log.V(1).Info(fmt.Sprintf("Category with key %s and value %s already exists; using extId %s.", categoryIdentifier.Key, categoryIdentifier.Value, *existing.ExtId))
+	return existing, nil
 }
 
 func isCategoryUsableForProject(category *prismModels.Category, projectExtID string) bool {
