@@ -18,9 +18,11 @@ Labels are a closed set. Names, VM UUIDs, Prism task UUIDs, IP addresses, and er
 
 - `capx.nutanix.com/vm-create-started-at` is present and older than 8 minutes. CAPX stamps that annotation once, after `spec.bootstrapRef` is set. `metadata.creationTimestamp` is not the clock.
 - `status.ready` is false, `status.failureReason` and `status.failureMessage` are empty, and `metadata.deletionTimestamp` is empty.
-- The `VMProvisioned` reason is not `ClusterInfrastructureNotReady`, `ControlplaneNotInitialized`, or `BootstrapDataNotReady`.
+- The machine is not waiting before infrastructure: the `VMProvisioned` reason is not `ClusterInfrastructureNotReady`, and it is not `ControlplaneNotInitialized` or `BootstrapDataNotReady` while `spec.bootstrapRef` is still unset. Once `spec.bootstrapRef` is set, CAPX no longer writes those two reasons, and the condition keeps the last one until the VM is provisioned. They are stale at that point, so a machine that waited for bootstrap data and then fails before VM creation (Prism Central unreachable, PC version, project or image lookups) still counts.
 
 The threshold is 8 minutes so the stuck gauge and `CAPXInfraVMCreateStuck` (`for: 1m`) can fire before a typical MHC `nodeStartupTimeout` of 10 minutes deletes the Machine. Once MHC deletes, the object leaves the gauge. A machine sitting in the 30-minute `capx.nutanix.com/vm-create-retry-after` backoff is stuck once the start annotation is older than 8 minutes. A controller restart does not reset the clock. The next scrape reads the annotation again.
+
+If listing `NutanixMachine` objects from the cache fails (for example before the cache syncs), that scrape omits the three gauges and increments `capx_infra_machines_collector_errors_total`. The rest of `/metrics` is still served. The list is bounded at 5 seconds, below the default 10-second scrape timeout.
 
 ## Counters and histograms
 
@@ -54,7 +56,7 @@ The following are not operation errors: an in-progress create poll (`errVMCreati
 
 `capx_infra_vm_create_duration_seconds` is one CreateVm attempt. The sample is the Prism task's `CompletedTime` minus `CreatedTime` (or `StartedTime` when `CreatedTime` is absent). The 30-minute backoff is not included. The histogram is labeled `result`. Buckets are 5, 10, 20, 30, 45, 60, 90, 120, 180, 240, 300, 450, 600, 900, 1200 seconds. A missing completion timestamp counts the task result and does not record a duration.
 
-`capx_infra_machine_provision_duration_seconds` runs from the start annotation until `status.ready` becomes true, or until `FailureReason` is set. Buckets are 30, 60, 90, 120, 180, 240, 300, 450, 600, 900, 1200, 1800 seconds.
+`capx_infra_machine_provision_duration_seconds` runs from the start annotation until `status.ready` becomes true, or until `FailureReason` is set. When the success sample is recorded, CAPX also sets `capx.nutanix.com/provision-recorded=true` on the NutanixMachine. A machine with that annotation is never observed again, even by another process: re-adopting its VM after the status was lost (for example after `clusterctl move`, which keeps annotations and drops status) would otherwise record the machine's whole age. Buckets are 30, 60, 90, 120, 180, 240, 300, 450, 600, 900, 1200, 1800 seconds.
 
 `capx_infra_prism_task_duration_seconds` and `capx_infra_prism_task_results_total` use `state` `succeeded`, `failed`, or `canceled`. Async tasks use the task timestamps. A failed CreateVm task is recorded once, when CAPX settles it: adoption, `FailureReason`, or a retry that clears the task annotation. A VM lookup or patch error that keeps the annotation does not record the task, so the next poll of that same task is not a second sample. Synchronous power-on `Wait` uses wall-clock time when the returned error is a known task failure. v3 `WaitForTaskToSucceed` returns success only when the status was `SUCCEEDED`, and that records `state=succeeded`. Any error from that wait (task `FAILED`, transport, timeout, or context cancel) is an operation error and not a Prism task state, because the error does not carry the task status enum. A polled 404 records no duration. Prism task buckets are 1, 2, 5, 10, 20, 30, 60, 90, 120, 180, 300, 600 seconds.
 
@@ -62,13 +64,13 @@ Kubernetes-only reconcilers are not copied onto these series. Their errors stay 
 
 ## Alerts
 
-`CAPXInfraOperationTerminal` fires when a terminal series increases, or when the series is new in the last 15 minutes. `increase()` alone misses the first sample of a new series.
+`CAPXInfraOperationTerminal` fires when a terminal series increases, or when the series is new in the last 15 minutes. `increase()` alone misses the first sample of a new series. A series that is only new to Prometheus is not a new failure: the new-series branch also requires that the same target (`job`, `instance`) was scraped with `up == 1` 15 minutes earlier, or that the pod's `process_start_time_seconds` is less than 20 minutes old. The first scrape of a new ServiceMonitor, a Prometheus restart without data, or a scrape gap longer than 15 minutes therefore does not fire for old failures. A failure recorded right after a controller restart still fires.
 
-`CAPXInfraOperationRetrying` fires when the 5-minute rate of `outcome=retryable` stays above zero for 10 minutes. It does not cover sticky CreateVm failures: those record one sample, then wait 30 minutes, so the 5-minute rate drops to zero between attempts.
+`CAPXInfraOperationRetrying` fires fast and then holds. It starts when `outcome=retryable` moved in at least 3 different scrapes within 5 minutes (`changes()`), held for 2 minutes, so a sustained failure fires in about 3 to 4 minutes. One failure, or a retry blip inside one or two scrapes, never fires. Failed reconciles back off up to `--rate-limiter-max-delay` (15 minutes by default), so later failures can be 15 or more minutes apart. While the alert is already firing, any retryable failure in the last 20 minutes keeps it firing (the rule reads its own `ALERTS` series). It resolves about 20 minutes after the last failure. The counter cannot tell a recovery from the wait before the next retry, so after a short outage that fired, the alert can stay up to 20 minutes. Raise the 20-minute window if `--rate-limiter-max-delay` is raised above about 18 minutes. Sticky CreateVm failures (30 minutes apart) are covered by `CAPXInfraVMCreateRetrying`.
 
-`CAPXInfraVMCreateRetrying` fires when there has been at least one retryable `vm_create` `task_failed` sample in the last 35 minutes, held for 5 minutes. That covers the sticky CreateVm path (up to 4 attempts, 30 minutes apart) while CAPX is still retrying, so an admin can fix Prism Central before the fourth failure.
+`CAPXInfraVMCreateRetrying` fires when there has been at least one retryable `vm_create` `task_failed` sample in the last 35 minutes, held for 5 minutes. That covers the sticky CreateVm path (up to 4 attempts, 30 minutes apart) while CAPX is still retrying, so an admin can fix Prism Central before the fourth failure. The first failed task creates the series, so it is matched as a new series, with the same guard as `CAPXInfraOperationTerminal` (35-minute lookback, pod younger than 40 minutes).
 
-`CAPXInfraVMCreateExhausted` fires when a terminal `vm_create` sample appears. That is either the fourth confirmed CreateVm failure, or the first one when Prism returns a non-retryable error (for example not enough cores or memory). CAPX has set `FailureReason=CreateError` and will not retry automatically.
+`CAPXInfraVMCreateExhausted` fires when a terminal `vm_create` sample appears, with the same new-series guard as `CAPXInfraOperationTerminal`. That is either the fourth confirmed CreateVm failure, or the first one when Prism returns a non-retryable error (for example not enough cores or memory). CAPX has set `FailureReason=CreateError` and will not retry automatically.
 
 ### One sample per event
 
@@ -77,10 +79,10 @@ A reconcile can read a `NutanixMachine` from the informer cache before CAPX's ow
 - a terminal sample and its provision-duration sample: once per machine.
 - a provision-duration sample on success: once per machine.
 - a terminal Prism task state, plus the `vm_create` / `vm_delete` success or retryable failure that follows from it: once per Prism task ID.
-- spec-build step successes: not again once CAPX has submitted CreateVm for the current attempt. The attempt is identified by `capx.nutanix.com/vm-create-failure-count`.
+- spec-build step successes: not again once CAPX has submitted CreateVm for the current attempt, or has committed a terminal failure for the machine (a failure before CreateVm, such as image not found). The attempt is identified by `capx.nutanix.com/vm-create-failure-count`.
 - `capx.nutanix.com/vm-create-started-at`: a stale reconcile reuses the first stamp and does not write a later time.
 
-The ledger is empty after a restart. That is safe: the cache is synced from the API server, and the persisted FailureReason, Ready, and task annotations cover the same cases.
+The ledger is empty after a restart. That is safe: the cache is synced from the API server, and the persisted FailureReason, Ready, task and `capx.nutanix.com/provision-recorded` annotations cover the same cases.
 
 `CAPXInfraVMCreateSlow` and `CAPXInfraPrismTaskSlow` require 10 observations in 15 minutes and hold for 10 minutes. The VM create alert uses `result=success` only.
 

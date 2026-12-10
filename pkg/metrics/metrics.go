@@ -38,6 +38,12 @@ const (
 	// metadata.creationTimestamp.
 	VMCreateStartedAtAnnotation = "capx.nutanix.com/vm-create-started-at"
 
+	// ProvisionRecordedAnnotation is set in the reconcile that records a
+	// successful machine_provision_duration sample. The dedupe ledger is per
+	// process; this survives restarts and clusterctl move (which drops status
+	// but keeps annotations), so re-adopting the VM does not record again.
+	ProvisionRecordedAnnotation = "capx.nutanix.com/provision-recorded"
+
 	// MachineStuckAfter is how long a machine may sit in infrastructure
 	// provisioning before MachinesCollector reports it stuck.
 	// Keep this below a typical MHC nodeStartupTimeout of 10 minutes so the stuck

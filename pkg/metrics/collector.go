@@ -20,17 +20,24 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
 )
 
 var machinesCollectorMu sync.Mutex
+
+// collectorListTimeout bounds the cache List in Collect. It stays below the
+// default Prometheus scrape timeout (10s) so a List that waits on an unsynced
+// cache cannot hang the /metrics handler.
+const collectorListTimeout = 5 * time.Second
 
 const (
 	failureReasonCreate  = "CreateError"
@@ -54,9 +61,12 @@ type MachinesCollector struct {
 	reader client.Reader
 	now    func() time.Time
 
-	ready  *prometheus.Desc
-	failed *prometheus.Desc
-	stuck  *prometheus.Desc
+	ready      *prometheus.Desc
+	failed     *prometheus.Desc
+	stuck      *prometheus.Desc
+	listErrors *prometheus.Desc
+
+	listErrorCount atomic.Uint64
 }
 
 // RegisterMachinesCollector registers the scrape-time gauge collector.
@@ -105,6 +115,11 @@ func NewMachinesCollector(reader client.Reader, now func() time.Time) *MachinesC
 			"NutanixMachines in infrastructure provisioning longer than 8 minutes, excluding pre-bootstrap waits and terminal failures.",
 			nil, nil,
 		),
+		listErrors: prometheus.NewDesc(
+			"capx_infra_machines_collector_errors_total",
+			"Scrapes where listing NutanixMachines from the cache failed. The ready, failed and stuck gauges are omitted from those scrapes.",
+			nil, nil,
+		),
 	}
 }
 
@@ -113,6 +128,7 @@ func (c *MachinesCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.ready
 	ch <- c.failed
 	ch <- c.stuck
+	ch <- c.listErrors
 }
 
 // Collect implements prometheus.Collector.
@@ -122,10 +138,17 @@ func (c *MachinesCollector) Collect(ch chan<- prometheus.Metric) {
 	c.mu.RUnlock()
 
 	list := &infrav1.NutanixMachineList{}
-	if err := reader.List(context.Background(), list); err != nil {
-		ch <- prometheus.NewInvalidMetric(c.ready, err)
+	ctx, cancel := context.WithTimeout(context.Background(), collectorListTimeout)
+	defer cancel()
+	if err := reader.List(ctx, list); err != nil {
+		// Do not emit an invalid metric: the controller-runtime handler would then
+		// fail the whole /metrics response, dropping every other metric too.
+		c.listErrorCount.Add(1)
+		ctrllog.Log.WithName("capx-metrics").Error(err, "failed to list NutanixMachines for scrape-time gauges")
+		ch <- prometheus.MustNewConstMetric(c.listErrors, prometheus.CounterValue, float64(c.listErrorCount.Load()))
 		return
 	}
+	ch <- prometheus.MustNewConstMetric(c.listErrors, prometheus.CounterValue, float64(c.listErrorCount.Load()))
 
 	now := c.now()
 	var ready, stuck float64
@@ -178,7 +201,7 @@ func MachineCreateStuck(machine *infrav1.NutanixMachine, now time.Time) bool {
 	if failureReasonSet(machine) || failureMessageSet(machine) {
 		return false
 	}
-	if _, preInfra := preInfraReasons[vmProvisionedReason(machine)]; preInfra {
+	if waitingBeforeInfra(machine) {
 		return false
 	}
 	started, ok := ProvisioningStartedAt(machine)
@@ -235,6 +258,27 @@ func failureReasonSet(machine *infrav1.NutanixMachine) bool {
 
 func failureMessageSet(machine *infrav1.NutanixMachine) bool {
 	return machine.Status.FailureMessage != nil && *machine.Status.FailureMessage != ""
+}
+
+// waitingBeforeInfra reports whether the VMProvisioned reason is a current
+// pre-infrastructure wait.
+//
+// The controller writes BootstrapDataNotReady and ControlplaneNotInitialized
+// only while spec.bootstrapRef is unset. Once it is set, ensureBootstrapRef
+// returns early and nothing rewrites the condition until the VM is provisioned,
+// so those reasons are stale. Treating them as waits would hide machines that
+// fail later, before VM creation (Prism unreachable, PC version, project or
+// image lookups). ClusterInfrastructureNotReady is checked on every reconcile
+// before bootstrap data and stays current.
+func waitingBeforeInfra(machine *infrav1.NutanixMachine) bool {
+	reason := vmProvisionedReason(machine)
+	if _, preInfra := preInfraReasons[reason]; !preInfra {
+		return false
+	}
+	if reason == infrav1.ClusterInfrastructureNotReady {
+		return true
+	}
+	return machine.Spec.BootstrapRef == nil
 }
 
 func vmProvisionedReason(machine *infrav1.NutanixMachine) string {

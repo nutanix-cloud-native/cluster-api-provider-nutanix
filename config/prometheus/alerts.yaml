@@ -16,16 +16,29 @@ spec:
         - alert: CAPXInfraOperationTerminal
           # increase() is 0 for a series that appears during the window, so a
           # first terminal failure also matches the raw counter unless that
-          # series already existed 15 minutes ago.
+          # series already existed 15 minutes ago. A series that is only new to
+          # Prometheus (first scrape of a new ServiceMonitor, a Prometheus restart
+          # without data, or a scrape gap over 15 minutes) is not a new failure:
+          # the new-series branch requires that this target was scraped
+          # successfully 15 minutes ago, or that the pod started within the last
+          # 20 minutes (a restarted controller only records new failures).
           expr: |
             (
               increase(capx_infra_operation_errors_total{outcome="terminal"}[15m]) > 0
             )
             or
             (
-              capx_infra_operation_errors_total{outcome="terminal"} > 0
-              unless
-              capx_infra_operation_errors_total{outcome="terminal"} offset 15m
+              (
+                capx_infra_operation_errors_total{outcome="terminal"} > 0
+                unless
+                capx_infra_operation_errors_total{outcome="terminal"} offset 15m
+              )
+              and on (job, instance)
+              (
+                (up offset 15m == 1)
+                or
+                (time() - process_start_time_seconds < 1200)
+              )
             )
           labels:
             severity: warning
@@ -34,33 +47,83 @@ spec:
             description: A NutanixMachine or related object has status.failureReason set. Inspect that status and the controller log. Labels do not contain names, UUIDs, or error text.
 
         - alert: CAPXInfraOperationRetrying
-          # A 1ms failure limiter can produce five retries in tens of milliseconds.
-          # Any retryable failures sustained for 10 minutes is the signal.
+          # Two parts:
+          # 1. Start: retryable failures in at least 3 different scrapes within
+          #    5 minutes (changes() counts scrapes where the counter moved), held
+          #    for 2 minutes. A sustained failure fires in about 3-4 minutes. One
+          #    failure, or a retry blip inside one or two scrapes, never fires.
+          # 2. Stay: failed reconciles back off up to --rate-limiter-max-delay
+          #    (15m by default), so later failures can be 15+ minutes apart and
+          #    part 1 stops matching. While this alert is already firing, any
+          #    failure in the last 20 minutes keeps it firing (it reads its own
+          #    ALERTS series). It resolves about 20 minutes after the last failure.
+          # The counter cannot tell a recovery from the wait before the next
+          # retry, so after a short outage that fired, the alert stays up to 20
+          # minutes. Raise the 20m window if --rate-limiter-max-delay is raised
+          # above ~18m.
           expr: |
             sum by (resource, operation, class) (
-              rate(capx_infra_operation_errors_total{outcome="retryable"}[5m])
-            ) > 0
-          for: 10m
+              changes(capx_infra_operation_errors_total{outcome="retryable"}[5m])
+            ) >= 3
+            or
+            (
+              sum by (resource, operation, class) (
+                increase(capx_infra_operation_errors_total{outcome="retryable"}[20m])
+              ) > 0
+              and on (resource, operation, class)
+              max_over_time(ALERTS{alertname="CAPXInfraOperationRetrying", alertstate="firing"}[5m])
+            )
+          for: 2m
           labels:
             severity: warning
           annotations:
             summary: CAPX infrastructure operation still failing
-            description: Prism or a local infrastructure step has been failing for 10 minutes and CAPX has not set FailureReason.
+            description: Prism or a local infrastructure step keeps failing (retryable failures in several scrapes over the last few minutes) and CAPX has not set FailureReason.
 
         # Sticky CreateVm failures record one retryable sample, then wait 30 minutes
         # before the next attempt (up to 4 attempts). rate([5m]) goes to zero in that
         # gap, so CAPXInfraOperationRetrying does not cover this path. increase over
         # longer than the backoff keeps the alert active while CAPX is still retrying.
+        # The first failed task creates the series at 1, and increase() of a new
+        # series is 0, so the new-series branch catches the first failure. It uses
+        # the same guard as CAPXInfraOperationTerminal against series that are only
+        # new to Prometheus.
         - alert: CAPXInfraVMCreateRetrying
           expr: |
-            increase(
-              capx_infra_operation_errors_total{
-                resource="nutanixmachine",
-                operation="vm_create",
-                outcome="retryable",
-                class="task_failed"
-              }[35m]
-            ) >= 1
+            (
+              increase(
+                capx_infra_operation_errors_total{
+                  resource="nutanixmachine",
+                  operation="vm_create",
+                  outcome="retryable",
+                  class="task_failed"
+                }[35m]
+              ) >= 1
+            )
+            or
+            (
+              (
+                capx_infra_operation_errors_total{
+                  resource="nutanixmachine",
+                  operation="vm_create",
+                  outcome="retryable",
+                  class="task_failed"
+                } > 0
+                unless
+                capx_infra_operation_errors_total{
+                  resource="nutanixmachine",
+                  operation="vm_create",
+                  outcome="retryable",
+                  class="task_failed"
+                } offset 35m
+              )
+              and on (job, instance)
+              (
+                (up offset 35m == 1)
+                or
+                (time() - process_start_time_seconds < 2400)
+              )
+            )
           for: 5m
           labels:
             severity: warning
@@ -83,17 +146,25 @@ spec:
             )
             or
             (
-              capx_infra_operation_errors_total{
-                resource="nutanixmachine",
-                operation="vm_create",
-                outcome="terminal"
-              } > 0
-              unless
-              capx_infra_operation_errors_total{
-                resource="nutanixmachine",
-                operation="vm_create",
-                outcome="terminal"
-              } offset 15m
+              (
+                capx_infra_operation_errors_total{
+                  resource="nutanixmachine",
+                  operation="vm_create",
+                  outcome="terminal"
+                } > 0
+                unless
+                capx_infra_operation_errors_total{
+                  resource="nutanixmachine",
+                  operation="vm_create",
+                  outcome="terminal"
+                } offset 15m
+              )
+              and on (job, instance)
+              (
+                (up offset 15m == 1)
+                or
+                (time() - process_start_time_seconds < 1200)
+              )
             )
           labels:
             severity: critical

@@ -176,3 +176,103 @@ func TestErrorWithoutTaskSampleStillCountsAsFirst(t *testing.T) {
 	capxmetrics.SwapForTest(t, prometheus.NewRegistry())
 	require.True(t, observeSettledPrismTask(fmt.Errorf("sync create error")))
 }
+
+// A terminal failure before CreateVm is submitted leaves no task annotation or
+// create-submitted key. Live (image not found), a stale reconcile then rebuilt
+// the spec and counted pc_version..gpu twice for one machine.
+func TestStaleReconcileAfterPreSubmitTerminalDoesNotRecountSteps(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, reg)
+	machine := staleTestMachine("m-presubmit")
+	stale := machine.DeepCopy() // cache copy from before the FailureReason patch
+	imageErr := fmt.Errorf("found no image with name x")
+
+	rctx := &nctx.MachineContext{NutanixMachine: machine}
+	recordCreateStepSuccess(rctx, capxmetrics.OpPCVersion)
+	setInfraFailure(rctx, capxmetrics.OpImage, createErrorFailureReason, imageErr)
+	commitPendingInfraFailure(rctx) // status patch succeeded
+
+	srctx := &nctx.MachineContext{NutanixMachine: stale}
+	recordCreateStepSuccess(srctx, capxmetrics.OpPCVersion)
+	setInfraFailure(srctx, capxmetrics.OpImage, createErrorFailureReason, imageErr)
+	commitPendingInfraFailure(srctx)
+
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operations_total", map[string]string{
+		"operation": capxmetrics.OpPCVersion, "result": capxmetrics.ResultSuccess,
+	}))
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"operation": capxmetrics.OpImage, "outcome": capxmetrics.OutcomeTerminal,
+	}))
+}
+
+// If the FailureReason patch fails, nothing is committed and the next pass is a
+// real new attempt: its steps count.
+func TestPreSubmitTerminalWithFailedPatchStillCountsNextAttempt(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, reg)
+	machine := staleTestMachine("m-patch-failed")
+	retry := machine.DeepCopy()
+
+	rctx := &nctx.MachineContext{NutanixMachine: machine}
+	recordCreateStepSuccess(rctx, capxmetrics.OpPCVersion)
+	setInfraFailure(rctx, capxmetrics.OpImage, createErrorFailureReason, fmt.Errorf("found no image"))
+	// no commitPendingInfraFailure: the status patch failed
+
+	recordCreateStepSuccess(&nctx.MachineContext{NutanixMachine: retry}, capxmetrics.OpPCVersion)
+	require.Equal(t, 2.0, metricValue(t, reg, "capx_infra_operations_total", map[string]string{
+		"operation": capxmetrics.OpPCVersion, "result": capxmetrics.ResultSuccess,
+	}))
+}
+
+// Live: after a restart the VM was adopted (existing_vm) and provision was
+// recorded again, 1,874 s from the original stamp. clusterctl move drops status
+// and keeps annotations, so the marker must stop that in a new process.
+func TestProvisionIsNotRecordedAgainAfterReadoptionInANewProcess(t *testing.T) {
+	first := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, first)
+	machine := staleTestMachine("m-readopt")
+	capxmetrics.StampVMCreateStartedAt(machine, time.Now().Add(-30*time.Second))
+
+	observeMachineProvision(machine, capxmetrics.ResultSuccess)
+	require.Equal(t, 1.0, metricValue(t, first, "capx_infra_machine_provision_duration_seconds", map[string]string{
+		"result": capxmetrics.ResultSuccess,
+	}))
+	require.Equal(t, "true", machine.Annotations[capxmetrics.ProvisionRecordedAnnotation])
+
+	// New process (fresh ledger); status is gone, annotations survived.
+	second := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, second)
+	moved := machine.DeepCopy()
+	moved.Status = infrav1.NutanixMachineStatus{}
+	observeMachineProvision(moved, capxmetrics.ResultSuccess)
+	observeMachineProvision(moved, capxmetrics.ResultError)
+	require.Equal(t, 0.0, metricValue(t, second, "capx_infra_machine_provision_duration_seconds", map[string]string{
+		"result": capxmetrics.ResultSuccess,
+	}))
+	require.Equal(t, 0.0, metricValue(t, second, "capx_infra_machine_provision_duration_seconds", map[string]string{
+		"result": capxmetrics.ResultError,
+	}))
+}
+
+func TestProvisionMarkerOnStalePassAndNotOnError(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, reg)
+
+	ok := staleTestMachine("m-marker")
+	capxmetrics.StampVMCreateStartedAt(ok, time.Now().Add(-20*time.Second))
+	stale := ok.DeepCopy()
+	observeMachineProvision(ok, capxmetrics.ResultSuccess)
+	observeMachineProvision(stale, capxmetrics.ResultSuccess)
+	require.Equal(t, "true", stale.Annotations[capxmetrics.ProvisionRecordedAnnotation], "stale pass also persists the marker")
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_machine_provision_duration_seconds", map[string]string{
+		"result": capxmetrics.ResultSuccess,
+	}))
+
+	failed := staleTestMachine("m-error")
+	capxmetrics.StampVMCreateStartedAt(failed, time.Now().Add(-5*time.Second))
+	observeMachineProvision(failed, capxmetrics.ResultError)
+	require.NotContains(t, failed.Annotations, capxmetrics.ProvisionRecordedAnnotation)
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_machine_provision_duration_seconds", map[string]string{
+		"result": capxmetrics.ResultError,
+	}))
+}

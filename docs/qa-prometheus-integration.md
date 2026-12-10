@@ -88,11 +88,14 @@ Stuck clock:
 
 - Starts when CAPX stamps `capx.nutanix.com/vm-create-started-at` after bootstrap data is available.
 - Does **not** use `metadata.creationTimestamp`.
-- Excludes `ClusterInfrastructureNotReady`, `ControlplaneNotInitialized`, `BootstrapDataNotReady`.
+- Excludes `ClusterInfrastructureNotReady`. Excludes `ControlplaneNotInitialized` and `BootstrapDataNotReady` only while `spec.bootstrapRef` is unset: after that those reasons are stale, so a machine that waited for bootstrap data and then fails before VM creation (for example Prism Central unreachable) **is** stuck.
+- If the cache List fails, that scrape omits the three gauges and increments `capx_infra_machines_collector_errors_total`; the rest of `/metrics` is still served.
 - A machine in the 30-minute `capx.nutanix.com/vm-create-retry-after` backoff **is** stuck once the start annotation is older than 8 minutes.
 - The 8-minute threshold is below a typical MHC `nodeStartupTimeout` of 10 minutes, so the stuck gauge can rise before MHC deletes the Machine.
 
 Restart the controller pod. The gauges must still match the API. There is no in-memory Inc/Dec state to rebuild.
+
+A machine whose provision success was recorded has `capx.nutanix.com/provision-recorded=true`. Clearing its `status` (as `clusterctl move` does) and letting CAPX re-adopt the VM must add `idempotent_accepts{reason="existing_vm"}` and no second `machine_provision_duration_seconds` sample.
 
 ## 5. Counter and histogram rules
 
@@ -142,10 +145,10 @@ Do not put the Prism failure sentence into a Prometheus label. It belongs on `st
 
 | Alert | Trigger |
 | --- | --- |
-| `CAPXInfraOperationTerminal` | `increase(...{outcome="terminal"}[15m]) > 0` **or** the series is new (`metric > 0 unless metric offset 15m`) |
-| `CAPXInfraOperationRetrying` | `sum by (resource, operation, class) (rate(...{outcome="retryable"}[5m])) > 0` for 10m |
-| `CAPXInfraVMCreateRetrying` | `increase(...{operation="vm_create",outcome="retryable",class="task_failed"}[35m]) >= 1` for 5m. Covers the sticky CreateVm path (4 attempts, 30m apart) while CAPX is still retrying. Fix Prism Central before attempt 4. |
-| `CAPXInfraVMCreateExhausted` | Terminal `vm_create` sample (same first-sample pattern as OperationTerminal). Fourth CreateVm failure, or the first for a non-retryable Prism error such as not enough cores; CAPX set `FailureReason=CreateError`. |
+| `CAPXInfraOperationTerminal` | `increase(...{outcome="terminal"}[15m]) > 0` **or** the series is new (`metric > 0 unless metric offset 15m`) and the target was up 15m ago or the pod started less than 20m ago (old counters on a first scrape or after a long scrape gap do not fire) |
+| `CAPXInfraOperationRetrying` | Start: `sum by (resource, operation, class) (changes(...{outcome="retryable"}[5m])) >= 3`, for 2m (fires about 3-4m into a sustained failure; 1 failure or a blip within 1-2 scrapes never fires). Stay: while already firing, `increase(...[20m]) > 0` keeps it firing across the 15m max backoff (reads its own `ALERTS` series). Resolves about 20m after the last failure. |
+| `CAPXInfraVMCreateRetrying` | `increase(...{operation="vm_create",outcome="retryable",class="task_failed"}[35m]) >= 1` **or** the series is new in 35m (same guard as Terminal, 35m / 40m), for 5m. Fires for the first failed task. Covers the sticky CreateVm path (4 attempts, 30m apart) while CAPX is still retrying. Fix Prism Central before attempt 4. |
+| `CAPXInfraVMCreateExhausted` | Terminal `vm_create` sample (same first-sample pattern and guard as OperationTerminal). Fourth CreateVm failure, or the first for a non-retryable Prism error such as not enough cores; CAPX set `FailureReason=CreateError`. |
 | `CAPXInfraVMCreateSlow` | success p95 > 300s over 15m, at least 10 success samples, for 10m |
 | `CAPXInfraPrismTaskSlow` | p95 > 120s over 15m, at least 10 samples, for 10m |
 | `CAPXInfraVMCreateStuck` | `capx_infra_machines_create_stuck > 0` for 1m |

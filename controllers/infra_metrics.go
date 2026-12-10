@@ -97,22 +97,52 @@ func failureReasonAlreadySet(machine *infrav1.NutanixMachine) bool {
 // observeMachineProvision records end-to-end provisioning once per machine.
 // A machine reaches Ready or FailureReason once. A second call comes from a
 // reconcile that read the machine from a stale cache, and is dropped.
+//
+// A machine that already recorded a successful provision (the annotation is
+// present) is being re-adopted after its status was lost, for example after a
+// restart or clusterctl move. Measuring from the original stamp would record
+// its whole age, so it is skipped.
 func observeMachineProvision(machine *infrav1.NutanixMachine, result string) {
+	if machine == nil {
+		return
+	}
+	if machine.Annotations[capxmetrics.ProvisionRecordedAnnotation] != "" {
+		return
+	}
 	started, ok := capxmetrics.ProvisioningStartedAt(machine)
 	if !ok {
 		return
 	}
-	if !capxmetrics.DefaultLedger().First("provision/" + capxmetrics.ObjectKey(machine)) {
+	first := capxmetrics.DefaultLedger().First("provision/" + capxmetrics.ObjectKey(machine))
+	if result == capxmetrics.ResultSuccess {
+		// Persisted by the end-of-reconcile patch. Set it on a stale second pass
+		// too, so the marker lands even if the first pass's patch did not.
+		markProvisionRecorded(machine)
+	}
+	if !first {
 		return
 	}
 	capxmetrics.Default().ObserveMachineProvision(result, time.Since(started))
+}
+
+func markProvisionRecorded(machine *infrav1.NutanixMachine) {
+	annotations := machine.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[capxmetrics.ProvisionRecordedAnnotation] = "true"
+	machine.SetAnnotations(annotations)
 }
 
 // firstTerminalSample reports whether this process has not yet recorded a
 // terminal sample for machine, and marks it. FailureReason is never cleared,
 // so a machine has at most one terminal sample.
 func firstTerminalSample(machine *infrav1.NutanixMachine) bool {
-	return capxmetrics.DefaultLedger().First("terminal/" + capxmetrics.ObjectKey(machine))
+	return capxmetrics.DefaultLedger().First(terminalKey(machine))
+}
+
+func terminalKey(machine *infrav1.NutanixMachine) string {
+	return "terminal/" + capxmetrics.ObjectKey(machine)
 }
 
 // createSubmittedKey names one create attempt of machine. The failure count
@@ -177,6 +207,11 @@ func recordInfraSuccess(operation string) {
 // already exists, are not new logical attempts. The ledger check covers a
 // reconcile that reads the machine from a stale cache, before the task
 // annotation this process wrote is visible.
+//
+// A terminal failure before CreateVm is submitted (image, GPU, subnet, project,
+// disk) leaves no task annotation or create-submitted key. A stale reconcile that
+// does not yet see the persisted FailureReason would rebuild the spec and count
+// every earlier step again, so the committed terminal sample also ends the attempt.
 func recordCreateStepSuccess(rctx *nctx.MachineContext, operation string) {
 	if rctx == nil || rctx.NutanixMachine == nil {
 		return
@@ -188,6 +223,9 @@ func recordCreateStepSuccess(rctx *nctx.MachineContext, operation string) {
 		return
 	}
 	if capxmetrics.DefaultLedger().Seen(createSubmittedKey(rctx.NutanixMachine)) {
+		return
+	}
+	if capxmetrics.DefaultLedger().Seen(terminalKey(rctx.NutanixMachine)) {
 		return
 	}
 	recordInfraSuccess(operation)
