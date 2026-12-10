@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 
 	prismModels "github.com/nutanix/ntnx-api-golang-clients/prism-go-client/v4/models/prism/v4/config"
@@ -30,6 +29,7 @@ import (
 	mockconverged "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/mocks/converged"
 	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/services"
 	converged "github.com/nutanix-cloud-native/prism-go-client/converged"
+	v4Converged "github.com/nutanix-cloud-native/prism-go-client/converged/v4"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -83,6 +83,59 @@ func Test_isRetryableAPIError(t *testing.T) {
 			err:      fmt.Errorf("failed to create VM: %w", &converged.APIError{Kind: nil, Cause: errors.New("validation error")}),
 			expected: false,
 		},
+		{
+			name:     "nil is not retryable",
+			err:      nil,
+			expected: false,
+		},
+		{
+			name: "accepted is retryable so the next reconcile re-reads the state",
+			err: &converged.APIError{
+				StatusCode:   409,
+				PrismMessage: []converged.PrismMessage{{Code: "VMM-30101", Message: "already exists"}},
+			},
+			expected: true,
+		},
+		{
+			name: "category already exists is retryable",
+			err: &converged.APIError{
+				StatusCode:   409,
+				PrismMessage: []converged.PrismMessage{{Code: "CTGRS-50002", Message: "category exists"}},
+			},
+			expected: true,
+		},
+		{
+			name: "HTTP 500 with VMM-10000 is retryable",
+			err: &converged.APIError{
+				Kind:         converged.ErrInternal,
+				StatusCode:   500,
+				PrismMessage: []converged.PrismMessage{{Code: "VMM-10000"}},
+			},
+			expected: true,
+		},
+		{
+			name: "child terminal code makes enriched task not retryable",
+			err: &services.EnrichedTaskError{
+				Err: &converged.TaskFailedError{
+					TaskUUID: "t1",
+					Messages: []converged.PrismMessage{{Code: "VMM-10011"}},
+				},
+				Parent:   []converged.PrismMessage{{Code: "VMM-10011"}},
+				Children: []converged.PrismMessage{{Code: "VMM-34418"}},
+			},
+			expected: false,
+		},
+		{
+			name: "parent retriable without child codes stays retryable",
+			err: &services.EnrichedTaskError{
+				Err: &converged.TaskFailedError{
+					TaskUUID: "t1",
+					Messages: []converged.PrismMessage{{Code: "VMM-10011"}},
+				},
+				Parent: []converged.PrismMessage{{Code: "VMM-10011"}},
+			},
+			expected: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -120,9 +173,12 @@ func TestEnrichTaskErrorWithFailedSubtasks(t *testing.T) {
 		err := enrichTaskErrorWithFailedSubtasks(context.Background(), mockClient.Client, parentUUID, parentErr)
 		require.Error(t, err)
 		assert.ErrorContains(t, err, parentErr.Error())
-		assert.ErrorContains(t, err, "failed_subtasks:")
 		assert.ErrorContains(t, err, dhcpMsg)
 		assert.ErrorContains(t, err, "Create VM vNIC port")
+		var enriched *services.EnrichedTaskError
+		require.True(t, errors.As(err, &enriched))
+		require.NotEmpty(t, enriched.Children)
+		assert.Equal(t, dhcpMsg, enriched.Children[0].Message)
 	})
 
 	t.Run("does not fall back to Get when list returns empty", func(t *testing.T) {
@@ -137,13 +193,13 @@ func TestEnrichTaskErrorWithFailedSubtasks(t *testing.T) {
 		assert.Equal(t, parentErr, err)
 	})
 
-	t.Run("falls back to parent subtask references when list errors", func(t *testing.T) {
+	t.Run("falls back to parent subtask references when list rejects the filter", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
 		mockClient := NewMockConvergedClient(ctrl)
 		failedStatus := prismModels.TASKSTATUS_FAILED
-		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, errors.New("list failed"))
+		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, errors.New("unsupported odata filter"))
 		mockClient.MockTasks.EXPECT().Get(gomock.Any(), parentUUID).Return(&prismModels.Task{
 			ExtId: ptr.To(parentUUID),
 			SubTasks: []prismModels.TaskReferenceInternal{
@@ -160,7 +216,9 @@ func TestEnrichTaskErrorWithFailedSubtasks(t *testing.T) {
 
 		err := enrichTaskErrorWithFailedSubtasks(context.Background(), mockClient.Client, parentUUID, parentErr)
 		require.Error(t, err)
-		assert.ErrorContains(t, err, dhcpMsg)
+		var enriched *services.EnrichedTaskError
+		require.True(t, errors.As(err, &enriched))
+		require.NotEmpty(t, enriched.Children)
 	})
 
 	t.Run("deduplicates identical ErrorMessages and LegacyErrorMessage", func(t *testing.T) {
@@ -184,14 +242,240 @@ func TestEnrichTaskErrorWithFailedSubtasks(t *testing.T) {
 
 		err := enrichTaskErrorWithFailedSubtasks(context.Background(), mockClient.Client, parentUUID, parentErr)
 		require.Error(t, err)
-		assert.Equal(t, 1, strings.Count(err.Error(), dhcpMsg))
+		var enriched *services.EnrichedTaskError
+		require.True(t, errors.As(err, &enriched))
+		assert.Equal(t, 1, len(enriched.Children))
 	})
 
 	t.Run("returns original error when parent error is nil", func(t *testing.T) {
 		err := enrichTaskErrorWithFailedSubtasks(context.Background(), nil, parentUUID, nil)
 		assert.NoError(t, err)
 	})
+
+	t.Run("returns original error when the tasks client is nil", func(t *testing.T) {
+		err := enrichTaskErrorWithFailedSubtasks(context.Background(), &v4Converged.Client{}, parentUUID, parentErr)
+		assert.Equal(t, parentErr, err)
+	})
+
+	t.Run("does not call Prism when the context is already canceled", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		mockClient := NewMockConvergedClient(ctrl)
+		err := enrichTaskErrorWithFailedSubtasks(ctx, mockClient.Client, parentUUID, parentErr)
+		assert.Equal(t, parentErr, err)
+	})
+
+	t.Run("does not fall back to Get when list fails transiently", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockClient := NewMockConvergedClient(ctrl)
+		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, &converged.APIError{
+			Kind:    converged.ErrInternal,
+			Message: "service unavailable",
+		})
+
+		err := enrichTaskErrorWithFailedSubtasks(context.Background(), mockClient.Client, parentUUID, parentErr)
+		assert.Equal(t, parentErr, err)
+	})
+
+	t.Run("deduplicates a message repeated on a child task", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockClient := NewMockConvergedClient(ctrl)
+		failedStatus := prismModels.TASKSTATUS_FAILED
+		grandchildUUID := "grandchild-vnic"
+		gomock.InOrder(
+			mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{
+				{
+					ExtId:                ptr.To(childUUID),
+					Status:               &failedStatus,
+					OperationDescription: ptr.To("Create VM NIC"),
+					ErrorMessages:        []prismErrors.AppMessage{{Message: ptr.To(dhcpMsg)}},
+				},
+			}, nil),
+			mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{
+				{
+					ExtId:                ptr.To(grandchildUUID),
+					Status:               &failedStatus,
+					OperationDescription: ptr.To("Assign IP"),
+					ErrorMessages:        []prismErrors.AppMessage{{Message: ptr.To(dhcpMsg)}},
+				},
+			}, nil),
+			mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{}, nil),
+		)
+
+		err := enrichTaskErrorWithFailedSubtasks(context.Background(), mockClient.Client, parentUUID, parentErr)
+		require.Error(t, err)
+		var enriched *services.EnrichedTaskError
+		require.True(t, errors.As(err, &enriched))
+		assert.Equal(t, 1, len(enriched.Children))
+		assert.Equal(t, dhcpMsg, enriched.Children[0].Message)
+	})
+
+	t.Run("caps unique subtask messages", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockClient := NewMockConvergedClient(ctrl)
+		failedStatus := prismModels.TASKSTATUS_FAILED
+		children := make([]prismModels.Task, 8)
+		for i := range children {
+			children[i] = prismModels.Task{
+				ExtId:                ptr.To(fmt.Sprintf("child-%d", i)),
+				Status:               &failedStatus,
+				OperationDescription: ptr.To("Place VM"),
+				ErrorMessages:        []prismErrors.AppMessage{{Message: ptr.To(fmt.Sprintf("reason-%d", i))}},
+			}
+		}
+		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return(children, nil)
+		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{}, nil).AnyTimes()
+
+		err := enrichTaskErrorWithFailedSubtasks(context.Background(), mockClient.Client, parentUUID, parentErr)
+		require.Error(t, err)
+		var enriched *services.EnrichedTaskError
+		require.True(t, errors.As(err, &enriched))
+		require.Len(t, enriched.Children, maxSubtaskMessages)
+		for i := 0; i < maxSubtaskMessages; i++ {
+			assert.Equal(t, fmt.Sprintf("reason-%d", i), enriched.Children[i].Message)
+		}
+	})
+
+	t.Run("collects a terminal code past the message cap", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockClient := NewMockConvergedClient(ctrl)
+		failedStatus := prismModels.TASKSTATUS_FAILED
+		children := make([]prismModels.Task, maxSubtaskMessages+1)
+		for i := range children {
+			children[i] = prismModels.Task{
+				ExtId:                ptr.To(fmt.Sprintf("child-%d", i)),
+				Status:               &failedStatus,
+				OperationDescription: ptr.To("Place VM"),
+				ErrorMessages:        []prismErrors.AppMessage{{Code: ptr.To("VMM-10011"), Message: ptr.To(fmt.Sprintf("reason-%d", i))}},
+			}
+		}
+		children[maxSubtaskMessages].ErrorMessages = []prismErrors.AppMessage{{Code: ptr.To("VMM-34418"), Message: ptr.To("no schedulable host")}}
+		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return(children, nil)
+		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{}, nil).AnyTimes()
+
+		parentTaskErr := &converged.TaskFailedError{TaskUUID: parentUUID, Messages: []converged.PrismMessage{{Code: "VMM-10011"}}}
+		err := enrichTaskErrorWithFailedSubtasks(context.Background(), mockClient.Client, parentUUID, parentTaskErr)
+		var enriched *services.EnrichedTaskError
+		require.True(t, errors.As(err, &enriched))
+		assert.Len(t, enriched.Details, maxSubtaskMessages)
+		assert.NotContains(t, err.Error(), "no schedulable host")
+		assert.Equal(t, services.ClassTerminal, services.ClassifyError(err))
+		assert.False(t, isRetryableAPIError(err))
+	})
+
+	t.Run("stops walking at max depth", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockClient := NewMockConvergedClient(ctrl)
+		failedStatus := prismModels.TASKSTATUS_FAILED
+		var lists int
+		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, ...converged.ODataOption) ([]prismModels.Task, error) {
+				lists++
+				return []prismModels.Task{
+					{
+						ExtId:                ptr.To(fmt.Sprintf("level-%d", lists)),
+						Status:               &failedStatus,
+						OperationDescription: ptr.To("Nested task"),
+						ErrorMessages:        []prismErrors.AppMessage{{Message: ptr.To(dhcpMsg)}},
+					},
+				}, nil
+			},
+		).AnyTimes()
+
+		err := enrichTaskErrorWithFailedSubtasks(context.Background(), mockClient.Client, parentUUID, parentErr)
+		require.Error(t, err)
+		assert.Equal(t, maxSubtaskDepth, lists)
+		var enriched *services.EnrichedTaskError
+		require.True(t, errors.As(err, &enriched))
+		assert.Equal(t, 1, len(enriched.Children))
+	})
+
+	t.Run("escapes single quotes in the task filter", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockClient := NewMockConvergedClient(ctrl)
+		var gotFilter string
+		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, opts ...converged.ODataOption) ([]prismModels.Task, error) {
+				sink := &odataFilterSink{}
+				for _, opt := range opts {
+					require.NoError(t, opt(sink))
+				}
+				gotFilter = sink.filter
+				return []prismModels.Task{}, nil
+			},
+		)
+
+		quotedID := "task-'id"
+		err := enrichTaskErrorWithFailedSubtasks(context.Background(), mockClient.Client, quotedID, parentErr)
+		assert.Equal(t, parentErr, err)
+		assert.Equal(t, fmt.Sprintf(failedSubtasksFilter, "task-''id"), gotFilter)
+	})
+
+	t.Run("child terminal code makes enriched error not retryable", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockClient := NewMockConvergedClient(ctrl)
+		failedStatus := prismModels.TASKSTATUS_FAILED
+		retriableParent := &converged.TaskFailedError{
+			TaskUUID: parentUUID,
+			Messages: []converged.PrismMessage{{Code: "VMM-10011", Message: "RETRYABLE_ERROR"}},
+		}
+		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{
+			{
+				ExtId:                ptr.To(childUUID),
+				Status:               &failedStatus,
+				OperationDescription: ptr.To("Place VM"),
+				ErrorMessages: []prismErrors.AppMessage{{
+					Code:    ptr.To("VMM-34418"),
+					Message: ptr.To("NO_SCHEDULABLE_HOST"),
+				}},
+			},
+		}, nil)
+		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{}, nil)
+
+		err := enrichTaskErrorWithFailedSubtasks(context.Background(), mockClient.Client, parentUUID, retriableParent)
+		require.Error(t, err)
+		var enriched *services.EnrichedTaskError
+		require.True(t, errors.As(err, &enriched))
+		require.NotEmpty(t, enriched.Children)
+		assert.Equal(t, "VMM-34418", enriched.Children[0].Code)
+		assert.False(t, isRetryableAPIError(err))
+		assert.ErrorIs(t, err, retriableParent)
+	})
 }
+
+// odataFilterSink records the OData filter passed to Tasks.List.
+type odataFilterSink struct {
+	filter string
+}
+
+func (s *odataFilterSink) SetPageOption(int) error  { return nil }
+func (s *odataFilterSink) SetLimitOption(int) error { return nil }
+func (s *odataFilterSink) SetFilterOption(filter string) error {
+	s.filter = filter
+	return nil
+}
+func (s *odataFilterSink) SetOrderByOption(string) error { return nil }
+func (s *odataFilterSink) SetExpandOption(string) error  { return nil }
+func (s *odataFilterSink) SetSelectOption(string) error  { return nil }
+func (s *odataFilterSink) SetApplyOption(string) error   { return nil }
 
 func TestWaitForConvergedOperation_EnrichesFailedWait(t *testing.T) {
 	ctrl := gomock.NewController(t)
@@ -225,4 +509,8 @@ func TestWaitForConvergedOperation_EnrichesFailedWait(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "generic parent error")
 	assert.ErrorContains(t, err, childMsg)
+	var enriched *services.EnrichedTaskError
+	require.True(t, errors.As(err, &enriched))
+	require.NotEmpty(t, enriched.Children)
+	assert.Equal(t, childMsg, enriched.Children[0].Message)
 }

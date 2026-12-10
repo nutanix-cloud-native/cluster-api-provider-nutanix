@@ -104,10 +104,11 @@ func (s *Simulator) handleCreateCategory(w http.ResponseWriter, r *http.Request)
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 	if existing := s.store.findCategory(*in.Key, *in.Value); existing != nil {
-		// CAPX treats this phrase, including the "extId:" spelling, as the
-		// list/create race and adopts the existing category.
-		writeError(w, http.StatusConflict, "CATEGORY_ALREADY_EXISTS",
-			fmt.Sprintf("category with the provided key and value already exists with extId: %s", *existing.category.ExtId))
+		// Matches Prism Central: 400, CTGRS-50023, no errorGroup. CAPX classifies the
+		// code as Accepted (the list/create race), re-reads the category, and adopts
+		// it. The message text is not parsed.
+		writeErrorWithCode(w, http.StatusBadRequest, "", "CTGRS-50023",
+			fmt.Sprintf("Operation failed as a category with the provided key and value already exists with extId:%s", *existing.category.ExtId))
 		return
 	}
 	rec := s.store.addCategory(*in.Key, *in.Value)

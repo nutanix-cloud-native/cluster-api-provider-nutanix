@@ -222,7 +222,11 @@ func TestCAPXMachineLifecycle(t *testing.T) {
 	require.Len(t, found, 1)
 	_, err = client.Categories.Create(ctx, category)
 	require.Error(t, err, "duplicate category must be rejected")
-	require.Contains(t, err.Error(), "category with the provided key and value already exists with extId:")
+	var dupErr *converged.APIError
+	require.ErrorAs(t, err, &dupErr)
+	require.Len(t, dupErr.PrismMessage, 1)
+	require.Equal(t, 400, dupErr.StatusCode)
+	require.Equal(t, "CTGRS-50023", dupErr.PrismMessage[0].Code)
 
 	// VM create, as getOrCreateVM does, then the providerID custom attribute.
 	vmSpec := capxVM("c1-md-0-abc", peExtID, subnetExtID, imageExtID)

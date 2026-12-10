@@ -608,7 +608,7 @@ func (r *NutanixMachineReconciler) pollPendingVMDeletion(rctx *nctx.MachineConte
 		if *task.Status == prismModels.TASKSTATUS_CANCELED {
 			taskErr = fmt.Errorf("task %s was canceled: %w", taskUUID, converged.ErrTaskFailed)
 		} else {
-			taskErr = fmt.Errorf("task %s failed: %w", taskUUID, converged.ErrTaskFailed)
+			taskErr = taskFailedErrorFromPrismTask(taskUUID, task)
 		}
 		taskErr = enrichTaskErrorWithFailedSubtasks(ctx, rctx.ConvergedClient, taskUUID, taskErr)
 		errorMsg := fmt.Errorf("failed to delete VM %s: %w", vmName, taskErr)
@@ -786,7 +786,10 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 	// A create task already submitted to Prism is polled by UUID. That is one Tasks.Get,
 	// and it skips PC version, project, resource-group, and VM-spec lookups while the
 	// task is still running. A missing task falls through to the full create path.
+	// A failed task is classified once the project is resolved and never re-creates
+	// in this reconcile.
 	var vm *vmmconfig.Vm
+	var failedCreateErr error
 	if taskID := rctx.NutanixMachine.Annotations[VMCreationTaskIDAnnotation]; taskID != "" && rctx.NutanixMachine.Status.VmUUID == "" {
 		pollVM, pollErr := r.pollPendingVMCreation(rctx, taskID)
 		switch {
@@ -795,7 +798,9 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 		case isVMCreationInProgress(pollErr):
 			log.Info(fmt.Sprintf("VM %s creation is still in progress; requeueing.", rctx.Machine.Name))
 			return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
-		case isVMCreationTaskNotFound(pollErr) || isPrismTaskFailed(pollErr):
+		case isPrismTaskFailed(pollErr):
+			failedCreateErr = pollErr
+		case isVMCreationTaskNotFound(pollErr):
 		default:
 			log.Error(pollErr, fmt.Sprintf("Failed to create VM %s.", rctx.Machine.Name))
 			return reconcile.Result{}, pollErr
@@ -848,7 +853,7 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 	// Resource groups are a PC 7.6+ concept, so skip resolution entirely on older PC
 	// versions even when an explicit (v3-resolved) project is present.
 	var resourceGroup *multidomainModels.ResourceGroup
-	if vm == nil && services.IsPCVersionHigherThan75(rctx.PCVersion) && effectiveProject != nil && effectiveProject.ExtID != nil {
+	if vm == nil && failedCreateErr == nil && services.IsPCVersionHigherThan75(rctx.PCVersion) && effectiveProject != nil && effectiveProject.ExtID != nil {
 		resourceGroup, err = resolveResourceGroup(rctx, effectiveProject)
 		if err != nil {
 			errorMsg := fmt.Errorf("failed to resolve resource group for VM %s: %w", rctx.Machine.Name, err)
@@ -864,7 +869,15 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 
 	// Create or get existing VM. Skipped when pollPendingVMCreation already adopted one.
 	if vm == nil {
-		vm, err = r.getOrCreateVM(rctx, effectiveProject, resourceGroup)
+		if failedCreateErr != nil {
+			var projectExtID *string
+			if effectiveProject != nil {
+				projectExtID = effectiveProject.ExtID
+			}
+			vm, err = r.handleFailedVMCreate(rctx, failedCreateErr, projectExtID)
+		} else {
+			vm, err = r.getOrCreateVM(rctx, effectiveProject, resourceGroup)
+		}
 		if err != nil {
 			// The VM creation task has been submitted to Prism Central but has not yet completed.
 			// This is not a failure: requeue and re-check the task on a later reconcile instead of
@@ -903,6 +916,10 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 	if vm.PowerState == nil || *vm.PowerState != vmmconfig.POWERSTATE_ON {
 		vm, err = r.powerOnVM(rctx, *vm.ExtId, rctx.Machine.Name, effectiveProject)
 		if err != nil {
+			if requeueAfter, ok := requeueAfterFromError(err); ok {
+				log.Info(fmt.Sprintf("Waiting for a free GPU to power on VM %s: %v", rctx.Machine.Name, err))
+				return reconcile.Result{RequeueAfter: requeueAfter}, nil
+			}
 			log.Error(err, fmt.Sprintf("Failed to power on VM %s.", rctx.Machine.Name))
 			return reconcile.Result{}, err
 		}
@@ -2188,6 +2205,7 @@ func (r *NutanixMachineReconciler) persistFailedVMCreateBackoff(rctx *nctx.Machi
 		patched.Annotations = map[string]string{}
 	}
 	delete(patched.Annotations, VMCreationRequestIDAnnotation)
+	delete(patched.Annotations, VMCreationTaskIDAnnotation)
 	patched.Annotations[VMCreateFailureCountAnnotation] = strconv.Itoa(failureCount)
 	if retryAt != nil {
 		patched.Annotations[VMCreateRetryAfterAnnotation] = retryAt.UTC().Format(time.RFC3339)
@@ -2203,6 +2221,7 @@ func (r *NutanixMachineReconciler) persistFailedVMCreateBackoff(rctx *nctx.Machi
 		rctx.NutanixMachine.Annotations = map[string]string{}
 	}
 	delete(rctx.NutanixMachine.Annotations, VMCreationRequestIDAnnotation)
+	delete(rctx.NutanixMachine.Annotations, VMCreationTaskIDAnnotation)
 	rctx.NutanixMachine.Annotations[VMCreateFailureCountAnnotation] = strconv.Itoa(failureCount)
 	if retryAt != nil {
 		rctx.NutanixMachine.Annotations[VMCreateRetryAfterAnnotation] = retryAt.UTC().Format(time.RFC3339)
@@ -2258,6 +2277,10 @@ func setVMProvisionedTaskFailedCondition(rctx *nctx.MachineContext, attempt int,
 	} else {
 		msg = fmt.Sprintf("Prism VM create failed (attempt %d/%d); will retry after %s: %v", attempt, maxFailedVMCreateAttempts, retryAfter, createErr)
 	}
+	markVMProvisionedTaskFailed(rctx, msg)
+}
+
+func markVMProvisionedTaskFailed(rctx *nctx.MachineContext, msg string) {
 	v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.VMProvisionedTaskFailed, capiv1beta1.ConditionSeverityError, "%s", msg)
 	v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
 		Type:    string(infrav1.VMProvisionedCondition),
@@ -2267,13 +2290,100 @@ func setVMProvisionedTaskFailedCondition(rctx *nctx.MachineContext, attempt int,
 	})
 }
 
-// adoptVMAfterFailedCreate re-reads Prism after a confirmed CreateVm task failure.
-// The lookup at the start of getOrCreateVM ran before this attempt, so it cannot see a
-// VM this task just created. A hit adopts that VM and leaves the request id in place.
+// handleFailedVMCreate decides what a failed VM create means, whether it failed
+// synchronously or as a Prism task polled on a later reconcile:
+//   - ClassTerminal: set failureReason; no adopt and no sticky backoff. A failed task
+//     may still have left a partial VM, so its identity is recorded for delete.
+//   - ClassAccepted: adopt the VM Prism says exists, otherwise set failureReason.
+//   - otherwise: adopt a VM left behind by the failed task, otherwise arm the sticky backoff.
+//
+// The create task id is cleared only once one of these outcomes is recorded. A lookup
+// or patch error keeps it, so the next reconcile re-polls the failed task and retries.
+func (r *NutanixMachineReconciler) handleFailedVMCreate(rctx *nctx.MachineContext, err error, projectExtID *string) (*vmmconfig.Vm, error) {
+	if isGPUShortage(rctx, err) {
+		// The GPU was taken after GetGPUList picked it: wait for one like #826 does
+		// for a GPU list with none free, instead of failing terminally.
+		adopted, adoptErr := r.adoptVMAfterFailedCreate(rctx, err, projectExtID)
+		if adoptErr != nil || adopted != nil {
+			return adopted, adoptErr
+		}
+		return nil, r.recoverNoAvailableGPUs(rctx, fmt.Errorf("%w: %w", services.ErrNoAvailableGPUs, err), createErrorFailureReason, true)
+	}
+	switch services.ClassifyError(err) {
+	case services.ClassTerminal:
+		if isPrismTaskFailed(err) {
+			if recordErr := r.recordVMLeftByFailedCreate(rctx, projectExtID); recordErr != nil {
+				return nil, recordErr
+			}
+		}
+		return nil, failTerminalVMCreate(rctx, err)
+	case services.ClassAccepted:
+		adopted, adoptErr := r.adoptVMAfterFailedCreate(rctx, err, projectExtID)
+		if adoptErr != nil {
+			return nil, adoptErr
+		}
+		if adopted != nil {
+			return adopted, nil
+		}
+		// Code said the VM exists. FindVM did not find it.
+		clearVMCreationTaskID(rctx.NutanixMachine)
+		rctx.SetFailureStatus(createErrorFailureReason, err)
+		return nil, err
+	}
+	adopted, adoptErr := r.adoptVMAfterFailedCreate(rctx, err, projectExtID)
+	if adoptErr != nil || adopted != nil {
+		return adopted, adoptErr
+	}
+	return nil, r.recoverStickyFailedVMCreate(rctx, err)
+}
+
+func failTerminalVMCreate(rctx *nctx.MachineContext, err error) error {
+	clearVMCreationTaskID(rctx.NutanixMachine)
+	if isPrismTaskFailed(err) {
+		markVMProvisionedTaskFailed(rctx, fmt.Sprintf("Prism VM create failed with a non-retryable error; not retrying: %v", err))
+	}
+	// failureReason may already be set by vmCreateFailure for sync errors.
+	rctx.SetFailureStatus(createErrorFailureReason, err)
+	return err
+}
+
+// recordVMLeftByFailedCreate records the identity of a VM a terminally failed create
+// task left behind, without adopting it, so reconcileDelete can remove it. A lookup
+// error is returned so the caller keeps the task id and re-polls instead of setting
+// failureReason with a possibly orphaned VM. A patch error is only logged: the
+// in-memory identity is persisted by the end-of-reconcile patch.
+func (r *NutanixMachineReconciler) recordVMLeftByFailedCreate(rctx *nctx.MachineContext, projectExtID *string) error {
+	if rctx.NutanixMachine.Status.VmUUID != "" {
+		return nil
+	}
+	log := ctrl.LoggerFrom(rctx.Context)
+	found, err := FindVM(rctx.Context, rctx.ConvergedClient, rctx.Machine, rctx.NutanixMachine, rctx.Machine.Name, projectExtID, rctx.PCVersion, nutanixV3Service(rctx))
+	if err != nil {
+		log.Error(err, "failed to look up VM after terminal Prism create task failure; keeping creation task id")
+		return err
+	}
+	if found == nil {
+		return nil
+	}
+	log.Info("Recording VM left by terminal Prism create task failure so delete can remove it",
+		"vmUUID", ptr.Deref(found.ExtId, ""))
+	if err := r.recordVMIdentity(rctx, found); err != nil {
+		log.Error(err, "failed to record VM identity after terminal create task failure")
+	}
+	return nil
+}
+
+// adoptVMAfterFailedCreate re-reads Prism after a create failure that may have left a VM.
+// Runs for Prism task failures and for ClassAccepted sync errors (e.g. 409 already exists).
+// Terminal classifications skip adopt. A hit adopts that VM and leaves the request id in place.
 // A lookup error also leaves the request id in place: clearing it without confirming
 // the VM is absent can create a second VM once backoff expires.
 func (r *NutanixMachineReconciler) adoptVMAfterFailedCreate(rctx *nctx.MachineContext, createErr error, projectExtID *string) (*vmmconfig.Vm, error) {
-	if !isPrismTaskFailed(createErr) {
+	class := services.ClassifyError(createErr)
+	if class == services.ClassTerminal && !isGPUShortage(rctx, createErr) {
+		return nil, nil
+	}
+	if class != services.ClassAccepted && !isPrismTaskFailed(createErr) {
 		return nil, nil
 	}
 
@@ -2292,8 +2402,30 @@ func (r *NutanixMachineReconciler) adoptVMAfterFailedCreate(rctx *nctx.MachineCo
 	if clearErr := r.clearVMCreateRecoveryAnnotations(rctx); clearErr != nil {
 		log.Error(clearErr, "failed to clear vm create recovery annotations after adopting VM from failed create")
 	}
+	if err := r.recordVMIdentity(rctx, found); err != nil {
+		log.Error(err, "failed to patch NutanixMachine after adopting VM from failed create")
+		return nil, err
+	}
+	clearVMCreationTaskID(rctx.NutanixMachine)
 	markVMProvisioned(rctx)
 	return found, nil
+}
+
+// recordVMIdentity persists the VM UUID and providerID. Delete finds the VM only
+// through these fields, and the CAPI Machine matches its Node by providerID.
+// The in-memory object is updated even when the patch fails so the end-of-reconcile
+// patch retries it.
+func (r *NutanixMachineReconciler) recordVMIdentity(rctx *nctx.MachineContext, vm *vmmconfig.Vm) error {
+	if vm == nil || vm.ExtId == nil {
+		return nil
+	}
+	patched := rctx.NutanixMachine.DeepCopy()
+	patched.Spec.ProviderID = GenerateProviderID(*vm.ExtId)
+	patched.Status.VmUUID = *vm.ExtId
+	err := r.patchMachineCopy(rctx, patched)
+	rctx.NutanixMachine.Spec.ProviderID = patched.Spec.ProviderID
+	rctx.NutanixMachine.Status.VmUUID = patched.Status.VmUUID
+	return err
 }
 
 // recoverStickyFailedVMCreate arms a durable create backoff after a confirmed Prism
@@ -2314,8 +2446,10 @@ func (r *NutanixMachineReconciler) recoverStickyFailedVMCreate(rctx *nctx.Machin
 	}
 	if vmUUID != "" {
 		// Identity already recorded — leave the request id alone; adopt/delete own it.
+		// The failed task is settled, so a later reconcile must not re-poll it.
 		log.Info("Prism create task failed but VM UUID is already set; not clearing creation request id",
 			"vmUUID", vmUUID)
+		clearVMCreationTaskID(rctx.NutanixMachine)
 		return createErr
 	}
 
@@ -2392,8 +2526,9 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 	if vmFound != nil {
 		log.Info(fmt.Sprintf("vm %s found with UUID %s", ptr.Deref(vmFound.Name, vmName), rctx.NutanixMachine.Status.VmUUID))
 		// QUEUED/RUNNING/CANCELING: do not adopt. Prism lists the VM before the
-		// create task finishes. FAILED/CANCELED with a VM already listed is the
-		// #818 adopt path: record this VM and leave the request-id in place.
+		// create task finishes. A terminal FAILED task sets failureReason. Any other
+		// FAILED/CANCELED with a VM already listed is the #818 adopt path: record
+		// this VM and leave the request-id in place.
 		if taskID := rctx.NutanixMachine.Annotations[VMCreationTaskIDAnnotation]; taskID != "" {
 			log.Info(fmt.Sprintf("vm %s found while create task %s is recorded; polling task before adopting", vmName, taskID))
 			polled, pollErr := r.pollPendingVMCreation(rctx, taskID)
@@ -2403,25 +2538,26 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 			if pollErr == nil {
 				return polled, nil
 			}
+			// A GPU shortage is not terminal: adopt the listed VM, and power-on waits for a GPU.
+			if isPrismTaskFailed(pollErr) && services.ClassifyError(pollErr) == services.ClassTerminal && !isGPUShortage(rctx, pollErr) {
+				// Record the listed VM so delete can remove it; failureReason stops reconcile.
+				if recordErr := r.recordVMIdentity(rctx, vmFound); recordErr != nil {
+					log.Error(recordErr, "failed to record VM identity after terminal create task failure")
+				}
+				return nil, failTerminalVMCreate(rctx, pollErr)
+			}
 			if !isVMCreationTaskNotFound(pollErr) && !isPrismTaskFailed(pollErr) {
 				return nil, pollErr
 			}
+			clearVMCreationTaskID(rctx.NutanixMachine)
 		}
 		// An adopted VM no longer needs a create backoff or a failure count.
 		if clearErr := r.clearVMCreateRecoveryAnnotations(rctx); clearErr != nil {
 			log.Error(clearErr, "failed to clear vm create recovery annotations after adopting existing VM")
 		}
-		if vmFound.ExtId != nil {
-			vmUUID := *vmFound.ExtId
-			patched := rctx.NutanixMachine.DeepCopy()
-			patched.Spec.ProviderID = GenerateProviderID(vmUUID)
-			patched.Status.VmUUID = vmUUID
-			if err := r.patchMachineCopy(rctx, patched); err != nil {
-				log.Error(err, "failed to patch NutanixMachine after adopting existing VM")
-				return nil, err
-			}
-			rctx.NutanixMachine.Spec.ProviderID = patched.Spec.ProviderID
-			rctx.NutanixMachine.Status.VmUUID = patched.Status.VmUUID
+		if err := r.recordVMIdentity(rctx, vmFound); err != nil {
+			log.Error(err, "failed to patch NutanixMachine after adopting existing VM")
+			return nil, err
 		}
 		markVMProvisioned(rctx)
 		return vmFound, nil
@@ -2558,8 +2694,10 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 	if err != nil {
 		return nil, r.handleGPUListError(rctx, vmName, err)
 	}
-	if clearErr := r.clearGPUWaitAnnotations(rctx); clearErr != nil {
-		return nil, fmt.Errorf("failed to clear GPU wait annotations after resolving GPUs for VM %s: %w", vmName, clearErr)
+	// Keep the wait count: a GPU listed as free can still be taken before create or
+	// power-on (VMM-30804/VMM-31304), and those retries share the budget. Power-on clears it.
+	if clearErr := r.clearGPUWaitRetryAfter(rctx); clearErr != nil {
+		return nil, fmt.Errorf("failed to clear GPU wait backoff after resolving GPUs for VM %s: %w", vmName, clearErr)
 	}
 	vm.Gpus = gpus
 
@@ -2592,11 +2730,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 	log.Info(fmt.Sprintf("Creating VM with name %s for cluster %s", vmName, rctx.NutanixCluster.Name))
 	vm, err = createAndWaitForVM(v4Converged.WithRequestID(ctx, requestID), rctx, vm, vmName)
 	if err != nil {
-		adopted, adoptErr := r.adoptVMAfterFailedCreate(rctx, err, effectiveProjectExtID)
-		if adoptErr != nil || adopted != nil {
-			return adopted, adoptErr
-		}
-		return nil, r.recoverStickyFailedVMCreate(rctx, err)
+		return r.handleFailedVMCreate(rctx, err, effectiveProjectExtID)
 	}
 
 	if vm == nil || vm.ExtId == nil {
@@ -2643,7 +2777,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 func (r *NutanixMachineReconciler) handleGPUListError(rctx *nctx.MachineContext, vmName string, err error) error {
 	errorMsg := fmt.Errorf("failed to get the GPU list to create the VM %s: %w", vmName, err)
 	if services.IsNoAvailableGPUs(err) {
-		return r.recoverNoAvailableGPUs(rctx, errorMsg)
+		return r.recoverNoAvailableGPUs(rctx, errorMsg, createErrorFailureReason, false)
 	}
 	if clearErr := r.clearGPUWaitAnnotations(rctx); clearErr != nil {
 		ctrl.LoggerFrom(rctx.Context).Error(clearErr, "failed to clear GPU wait annotations after non-wait GPU list error")
@@ -2656,26 +2790,28 @@ func (r *NutanixMachineReconciler) handleGPUListError(rctx *nctx.MachineContext,
 
 // recoverNoAvailableGPUs arms a durable GPU-wait backoff after matching GPUs are
 // all in use. The fourth observation sets failureReason and does not schedule
-// another wait.
-func (r *NutanixMachineReconciler) recoverNoAvailableGPUs(rctx *nctx.MachineContext, gpuErr error) error {
+// another wait. settleCreate is set when a VM create already failed for the GPU,
+// so the create request id and task id are dropped in the same patch: reusing
+// the request id would replay the failed task instead of creating again.
+func (r *NutanixMachineReconciler) recoverNoAvailableGPUs(rctx *nctx.MachineContext, gpuErr error, failureReason string, settleCreate bool) error {
 	log := ctrl.LoggerFrom(rctx.Context)
 	failureCount := gpuWaitFailureCount(rctx.NutanixMachine) + 1
 
 	if failureCount >= maxGPUWaitAttempts {
-		if persistErr := r.persistGPUWaitBackoff(rctx, nil, failureCount); persistErr != nil {
+		if persistErr := r.persistGPUWaitBackoff(rctx, nil, failureCount, settleCreate); persistErr != nil {
 			return fmt.Errorf("failed to persist GPU wait failure count: %w (gpu error: %v)", persistErr, gpuErr)
 		}
 		terminalErr := fmt.Errorf("no available GPUs after %d attempts; not retrying: %w", failureCount, gpuErr)
 		setNoAvailableGPUsCondition(rctx, failureCount, 0, terminalErr)
-		rctx.SetFailureStatus(createErrorFailureReason, terminalErr)
+		rctx.SetFailureStatus(failureReason, terminalErr)
 		log.Info("GPU wait exhausted retries; set failureReason",
 			"attempts", failureCount,
-			"failureReason", createErrorFailureReason)
+			"failureReason", failureReason)
 		return terminalErr
 	}
 
 	retryAt := nowFunc().Add(gpuWaitRetryAfter)
-	if persistErr := r.persistGPUWaitBackoff(rctx, &retryAt, failureCount); persistErr != nil {
+	if persistErr := r.persistGPUWaitBackoff(rctx, &retryAt, failureCount, settleCreate); persistErr != nil {
 		return fmt.Errorf("failed to persist GPU wait backoff: %w (gpu error: %v)", persistErr, gpuErr)
 	}
 	setNoAvailableGPUsCondition(rctx, failureCount, gpuWaitRetryAfter, gpuErr)
@@ -2704,37 +2840,50 @@ func setNoAvailableGPUsCondition(rctx *nctx.MachineContext, attempt int, retryAf
 }
 
 // persistGPUWaitBackoff records a "no available GPUs" observation. retryAt nil
-// means retries are exhausted (clear retry-after, keep the count).
-func (r *NutanixMachineReconciler) persistGPUWaitBackoff(rctx *nctx.MachineContext, retryAt *time.Time, failureCount int) error {
-	patched := rctx.NutanixMachine.DeepCopy()
-	if patched.Annotations == nil {
-		patched.Annotations = map[string]string{}
-	}
-	patched.Annotations[GPUWaitFailureCountAnnotation] = strconv.Itoa(failureCount)
-	if retryAt != nil {
-		patched.Annotations[GPUWaitRetryAfterAnnotation] = retryAt.UTC().Format(time.RFC3339)
-	} else {
-		delete(patched.Annotations, GPUWaitRetryAfterAnnotation)
+// means retries are exhausted (clear retry-after, keep the count). settleCreate
+// also drops the create request id and task id; see recoverNoAvailableGPUs.
+func (r *NutanixMachineReconciler) persistGPUWaitBackoff(rctx *nctx.MachineContext, retryAt *time.Time, failureCount int, settleCreate bool) error {
+	apply := func(machine *infrav1.NutanixMachine) {
+		if machine.Annotations == nil {
+			machine.Annotations = map[string]string{}
+		}
+		machine.Annotations[GPUWaitFailureCountAnnotation] = strconv.Itoa(failureCount)
+		if retryAt != nil {
+			machine.Annotations[GPUWaitRetryAfterAnnotation] = retryAt.UTC().Format(time.RFC3339)
+		} else {
+			delete(machine.Annotations, GPUWaitRetryAfterAnnotation)
+		}
+		if settleCreate {
+			delete(machine.Annotations, VMCreationRequestIDAnnotation)
+			delete(machine.Annotations, VMCreationTaskIDAnnotation)
+		}
 	}
 
+	patched := rctx.NutanixMachine.DeepCopy()
+	apply(patched)
 	if err := r.Patch(rctx.Context, patched, client.MergeFrom(rctx.NutanixMachine)); err != nil {
 		return err
 	}
-
-	if rctx.NutanixMachine.Annotations == nil {
-		rctx.NutanixMachine.Annotations = map[string]string{}
-	}
-	rctx.NutanixMachine.Annotations[GPUWaitFailureCountAnnotation] = strconv.Itoa(failureCount)
-	if retryAt != nil {
-		rctx.NutanixMachine.Annotations[GPUWaitRetryAfterAnnotation] = retryAt.UTC().Format(time.RFC3339)
-	} else {
-		delete(rctx.NutanixMachine.Annotations, GPUWaitRetryAfterAnnotation)
-	}
+	apply(rctx.NutanixMachine)
 	return nil
 }
 
-// clearGPUWaitAnnotations removes GPU wait backoff/count after GPUs resolve or a
-// non-wait GPU list failure replaces the wait path.
+// clearGPUWaitRetryAfter removes an expired GPU wait backoff and keeps the count.
+func (r *NutanixMachineReconciler) clearGPUWaitRetryAfter(rctx *nctx.MachineContext) error {
+	if rctx.NutanixMachine.Annotations[GPUWaitRetryAfterAnnotation] == "" {
+		return nil
+	}
+	patched := rctx.NutanixMachine.DeepCopy()
+	delete(patched.Annotations, GPUWaitRetryAfterAnnotation)
+	if err := r.Patch(rctx.Context, patched, client.MergeFrom(rctx.NutanixMachine)); err != nil {
+		return err
+	}
+	delete(rctx.NutanixMachine.Annotations, GPUWaitRetryAfterAnnotation)
+	return nil
+}
+
+// clearGPUWaitAnnotations removes GPU wait backoff/count after the VM powers on
+// with its GPUs, or a non-wait GPU list failure replaces the wait path.
 func (r *NutanixMachineReconciler) clearGPUWaitAnnotations(rctx *nctx.MachineContext) error {
 	if rctx.NutanixMachine.Annotations[GPUWaitRetryAfterAnnotation] == "" &&
 		rctx.NutanixMachine.Annotations[GPUWaitFailureCountAnnotation] == "" {
@@ -2786,7 +2935,8 @@ func markVMProvisioned(rctx *nctx.MachineContext) {
 // Return contract:
 //   - task SUCCEEDED: resolves and returns the created VM.
 //   - task FAILED/CANCELED: returns an isPrismTaskFailed error without setting failureReason.
-//     Callers hand this to #818 (adoptVMAfterFailedCreate / recoverStickyFailedVMCreate).
+//     The task UUID stays on the machine; callers pass the error to handleFailedVMCreate,
+//     which clears it once the outcome is recorded.
 //   - task CANCELING, QUEUED/RUNNING, or status not yet observable: returns errVMCreationInProgress
 //     so the caller requeues. The task UUID is stored on the machine for the next poll.
 func createAndWaitForVM(ctx context.Context, rctx *nctx.MachineContext, vm *vmmconfig.Vm, vmName string) (*vmmconfig.Vm, error) {
@@ -2839,16 +2989,13 @@ func createAndWaitForVM(ctx context.Context, rctx *nctx.MachineContext, vm *vmmc
 		log.Info(fmt.Sprintf("VM creation task %s for VM %s is CANCELING; requeueing", taskUUID, vmName))
 		return nil, errVMCreationInProgress
 	case prismModels.TASKSTATUS_FAILED, prismModels.TASKSTATUS_CANCELED:
-		// #818 owns this failure. Do not SetFailureStatus here: reconcileNormal
-		// stops when failureReason is set, which skips adoptVMAfterFailedCreate
-		// and the 4-attempt backoff, and leaves the request-id annotation set.
-		// The error text must match isPrismTaskFailed.
-		clearVMCreationTaskID(rctx.NutanixMachine)
+		// Do not SetFailureStatus here: callers classify and decide adopt / sticky backoff.
+		// The task id stays until handleFailedVMCreate settles the outcome.
 		var taskErr error
 		if *task.Status == prismModels.TASKSTATUS_CANCELED {
 			taskErr = fmt.Errorf("task %s was canceled: %w", taskUUID, converged.ErrTaskFailed)
 		} else {
-			taskErr = fmt.Errorf("task %s failed: %w", taskUUID, converged.ErrTaskFailed)
+			taskErr = taskFailedErrorFromPrismTask(taskUUID, task)
 		}
 		taskErr = enrichTaskErrorWithFailedSubtasks(ctx, convergedClient, taskUUID, taskErr)
 		return nil, fmt.Errorf("failed to create VM %s: %w", vmName, taskErr)
@@ -2863,8 +3010,10 @@ func createAndWaitForVM(ctx context.Context, rctx *nctx.MachineContext, vm *vmmc
 // Return contract:
 //   - task still QUEUED/RUNNING/CANCELING, or a transient Tasks.Get error: errVMCreationInProgress.
 //   - task not found: errVMCreationTaskNotFound, with the annotation cleared.
-//   - task FAILED/CANCELED: an isPrismTaskFailed error without failureReason; annotation cleared.
-//     Callers hand this to #818 (adopt if a VM exists, otherwise backoff/retry).
+//   - task FAILED/CANCELED: an isPrismTaskFailed error without failureReason. The annotation
+//     is kept so a reconcile that errors before classifying re-polls the same task.
+//     Callers classify it via handleFailedVMCreate (terminal, adopt, or sticky backoff),
+//     which clears the annotation once the outcome is recorded.
 //   - task SUCCEEDED: the created VM, with providerID and vmUUID set and the annotation cleared.
 func (r *NutanixMachineReconciler) pollPendingVMCreation(rctx *nctx.MachineContext, taskUUID string) (*vmmconfig.Vm, error) {
 	ctx := rctx.Context
@@ -2903,14 +3052,12 @@ func (r *NutanixMachineReconciler) pollPendingVMCreation(rctx *nctx.MachineConte
 		log.Info(fmt.Sprintf("VM creation task %s for VM %s is CANCELING; requeueing", taskUUID, vmName))
 		return nil, errVMCreationInProgress
 	case prismModels.TASKSTATUS_FAILED, prismModels.TASKSTATUS_CANCELED:
-		// Same contract as createAndWaitForVM: callers hand this to #818.
-		// Do not SetFailureStatus.
-		clearVMCreationTaskID(rctx.NutanixMachine)
+		// Same contract as createAndWaitForVM: callers classify and decide adopt / sticky backoff.
 		var taskErr error
 		if *task.Status == prismModels.TASKSTATUS_CANCELED {
 			taskErr = fmt.Errorf("task %s was canceled: %w", taskUUID, converged.ErrTaskFailed)
 		} else {
-			taskErr = fmt.Errorf("task %s failed: %w", taskUUID, converged.ErrTaskFailed)
+			taskErr = taskFailedErrorFromPrismTask(taskUUID, task)
 		}
 		taskErr = enrichTaskErrorWithFailedSubtasks(ctx, rctx.ConvergedClient, taskUUID, taskErr)
 		return nil, fmt.Errorf("failed to create VM %s: %w", vmName, taskErr)
@@ -2988,11 +3135,17 @@ func (r *NutanixMachineReconciler) adoptCreatedVM(rctx *nctx.MachineContext, vm 
 }
 
 func vmCreateFailure(rctx *nctx.MachineContext, vmName string, err error) error {
-	errorMsg := fmt.Errorf("failed to create VM %s: %w", vmName, err)
-	if !isRetryableAPIError(err) {
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+	wrapped := fmt.Errorf("failed to create VM %s: %w", vmName, err)
+	switch services.ClassifyError(err) {
+	case services.ClassAccepted:
+		// Caller runs FindVM. Do not set failureReason yet.
+		return wrapped
+	case services.ClassTerminal:
+		rctx.SetFailureStatus(createErrorFailureReason, wrapped)
+		return wrapped
+	default:
+		return wrapped // retriable / unknown: no failureReason
 	}
-	return errorMsg
 }
 
 // deployVMFromProfile deploys a VM from a VM profile
@@ -3029,7 +3182,7 @@ func (r *NutanixMachineReconciler) deployVMFromProfile(rctx *nctx.MachineContext
 	}
 
 	// Wait for the operation to complete
-	vmCreatedList, err := vmOp.Wait(ctx)
+	vmCreatedList, err := waitForConvergedOperation(ctx, convergedClient, vmOp)
 	if err != nil {
 		errorMsg := fmt.Errorf("failed to wait for VM %s deployment from profile %s. error: %w", vmName, vmProfileUUID, err)
 		if !isRetryableAPIError(err) {
@@ -3366,22 +3519,22 @@ func (r *NutanixMachineReconciler) powerOnVM(rctx *nctx.MachineContext, vmUUID, 
 		effectiveProjectExtID = effectiveProject.ExtID
 	}
 
+	// AHV assigns GPUs at power-on, so a GPU taken after GetGPUList shows up here.
+	if err := errIfGPUWaitBackoffActive(rctx); err != nil {
+		return nil, err
+	}
+
 	log.Info(fmt.Sprintf("Powering on VM %s", vmName))
 	powerOnTask, err := convergedClient.VMs.PowerOnVM(ctx, vmUUID)
 	if err != nil {
-		errMsg := fmt.Errorf("error occured while powering on VM %s: %w", vmName, err)
-		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(powerOnErrorFailureReason, errMsg)
-		}
-		return nil, errMsg
+		return nil, r.powerOnFailure(rctx, fmt.Errorf("error occured while powering on VM %s: %w", vmName, err), err)
 	}
-	_, err = powerOnTask.Wait(ctx)
+	_, err = waitForConvergedOperation(ctx, convergedClient, powerOnTask)
 	if err != nil {
-		errMsg := fmt.Errorf("error occured while waiting for VM %s to power on: %w", vmName, err)
-		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(powerOnErrorFailureReason, errMsg)
-		}
-		return nil, errMsg
+		return nil, r.powerOnFailure(rctx, fmt.Errorf("error occured while waiting for VM %s to power on: %w", vmName, err), err)
+	}
+	if clearErr := r.clearGPUWaitAnnotations(rctx); clearErr != nil {
+		log.Error(clearErr, "failed to clear GPU wait annotations after VM power on")
 	}
 
 	log.Info(fmt.Sprintf("Fetching VM %s after power on", vmName))
@@ -3394,6 +3547,24 @@ func (r *NutanixMachineReconciler) powerOnVM(rctx *nctx.MachineContext, vmUUID, 
 		return nil, errorMsg
 	}
 	return vm, nil
+}
+
+// isGPUShortage reports whether err is a GPU shortage for this machine. VMM-31304
+// covers any PCIe device, so it only counts for machines that request GPUs.
+func isGPUShortage(rctx *nctx.MachineContext, err error) bool {
+	return len(rctx.NutanixMachine.Spec.GPUs) > 0 && services.IsGPUInsufficientResources(err)
+}
+
+// powerOnFailure turns a GPU shortage into the #826 GPU wait, and otherwise sets
+// PowerOnError for non-retryable errors.
+func (r *NutanixMachineReconciler) powerOnFailure(rctx *nctx.MachineContext, errMsg, err error) error {
+	if isGPUShortage(rctx, err) {
+		return r.recoverNoAvailableGPUs(rctx, fmt.Errorf("%w: %w", services.ErrNoAvailableGPUs, errMsg), powerOnErrorFailureReason, false)
+	}
+	if !isRetryableAPIError(err) {
+		rctx.SetFailureStatus(powerOnErrorFailureReason, errMsg)
+	}
+	return errMsg
 }
 
 func (r *NutanixMachineReconciler) addGuestCustomizationToVM(rctx *nctx.MachineContext, vm *vmmconfig.Vm) error {
