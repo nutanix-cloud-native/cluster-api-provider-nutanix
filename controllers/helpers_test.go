@@ -1346,87 +1346,149 @@ func TestGetOrCreateCategories_DoesNotSetProjectWhenUnscoped(t *testing.T) {
 	assert.Equal(t, createdCategoryExtID, *got[0].ExtId)
 }
 
-func TestExistingCategoryExtID(t *testing.T) {
-	extID := "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
-	got, ok, err := existingCategoryExtID(fmt.Errorf("400 InvalidArgument: Operation failed as a category with the provided key and value already exists with extId: %s", extID))
-	require.NoError(t, err)
-	assert.True(t, ok)
-	assert.Equal(t, extID, got)
-
-	got, ok, err = existingCategoryExtID(errors.New("category with the provided key and value already exists"))
-	require.NoError(t, err)
-	assert.True(t, ok)
-	assert.Empty(t, got)
-
-	_, ok, err = existingCategoryExtID(errors.New("prism unavailable"))
-	require.NoError(t, err)
-	assert.False(t, ok)
-	_, ok, err = existingCategoryExtID(nil)
-	require.NoError(t, err)
-	assert.False(t, ok)
+// categoryAcceptedErr is Prism's Create response when the key-value already exists
+// (Prism Central returns 400 with CTGRS-50023). The message names a different extId
+// on purpose: the extId must come from the re-read Category, never from the error text.
+func categoryAcceptedErr(code string) error {
+	return &converged.APIError{
+		StatusCode: 400,
+		PrismMessage: []converged.PrismMessage{{
+			Code:    code,
+			Message: "Operation failed as a category with the provided key and value already exists with extId:message-ext-id",
+		}},
+	}
 }
 
 func TestGetOrCreateCategories_CreateAlreadyExists(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
+	for _, code := range []string{"CTGRS-50002", "CTGRS-50023", "CTGRS-50044"} {
+		t.Run(code, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
 
-	ctx := context.Background()
-	mockClient := NewMockConvergedClient(ctrl)
-	existingCategoryExtID := "existing-category"
-	ids := []*infrav1.NutanixCategoryIdentifier{{
-		Key:   infrav1.DefaultCAPICategoryKeyForName,
-		Value: "my-cluster",
-	}}
+			ctx := context.Background()
+			mockClient := NewMockConvergedClient(ctrl)
+			ids := []*infrav1.NutanixCategoryIdentifier{{
+				Key:   infrav1.DefaultCAPICategoryKeyForName,
+				Value: "my-cluster",
+			}}
 
-	// List misses the category (for example a concurrent create). Create then fails
-	// with Prism's already-exists error, which carries the existing extId and no body.
-	mockClient.MockCategories.EXPECT().List(ctx, gomock.Any()).Return([]prismModels.Category{}, nil)
-	mockClient.MockCategories.EXPECT().Create(ctx, gomock.Any()).DoAndReturn(
-		func(_ context.Context, in *prismModels.Category) (*prismModels.Category, error) {
-			assert.Equal(t, infrav1.DefaultCAPICategoryKeyForName, *in.Key)
-			assert.Equal(t, "my-cluster", *in.Value)
-			assert.Nil(t, in.ProjectExtId)
-			return nil, fmt.Errorf("400 InvalidArgument: Operation failed as a category with the provided key and value already exists with extId: %s", existingCategoryExtID)
-		},
-	)
+			// List misses the category (a concurrent create), Create reports it exists,
+			// and the re-read returns it.
+			existing := prismModels.Category{
+				ExtId: ptr.To("existing-category"),
+				Key:   ptr.To(infrav1.DefaultCAPICategoryKeyForName),
+				Value: ptr.To("my-cluster"),
+			}
+			gomock.InOrder(
+				mockClient.MockCategories.EXPECT().List(ctx, gomock.Any()).Return([]prismModels.Category{}, nil),
+				mockClient.MockCategories.EXPECT().List(ctx, gomock.Any()).Return([]prismModels.Category{existing}, nil),
+			)
+			mockClient.MockCategories.EXPECT().Create(ctx, gomock.Any()).DoAndReturn(
+				func(_ context.Context, in *prismModels.Category) (*prismModels.Category, error) {
+					assert.Equal(t, infrav1.DefaultCAPICategoryKeyForName, *in.Key)
+					assert.Equal(t, "my-cluster", *in.Value)
+					assert.Nil(t, in.ProjectExtId)
+					return nil, categoryAcceptedErr(code)
+				},
+			)
 
-	got, err := GetOrCreateCategories(ctx, mockClient.Client, ids)
-	require.NoError(t, err)
-	require.Len(t, got, 1)
-	require.NotNil(t, got[0])
-	assert.Equal(t, existingCategoryExtID, *got[0].ExtId)
-	assert.Equal(t, infrav1.DefaultCAPICategoryKeyForName, *got[0].Key)
-	assert.Equal(t, "my-cluster", *got[0].Value)
+			got, err := GetOrCreateCategories(ctx, mockClient.Client, ids)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.NotNil(t, got[0])
+			assert.Equal(t, "existing-category", *got[0].ExtId)
+			assert.Equal(t, infrav1.DefaultCAPICategoryKeyForName, *got[0].Key)
+			assert.Equal(t, "my-cluster", *got[0].Value)
+		})
+	}
 }
 
 func TestGetOrCreateCategoriesForProject_CreateAlreadyExists(t *testing.T) {
+	const targetProjectExtID = "target-project"
+	ids := []*infrav1.NutanixCategoryIdentifier{{
+		Key:   infrav1.DefaultCAPICategoryKeyForName,
+		Value: "my-cluster",
+	}}
+	category := func(extID string, projectExtID *string) prismModels.Category {
+		return prismModels.Category{
+			ExtId:        ptr.To(extID),
+			Key:          ptr.To(infrav1.DefaultCAPICategoryKeyForName),
+			Value:        ptr.To("my-cluster"),
+			ProjectExtId: projectExtID,
+		}
+	}
+	setup := func(t *testing.T, reread []prismModels.Category, rereadErr error) *MockConvergedClientWrapper {
+		t.Helper()
+		ctrl := gomock.NewController(t)
+		t.Cleanup(ctrl.Finish)
+		mockClient := NewMockConvergedClient(ctrl)
+		gomock.InOrder(
+			mockClient.MockCategories.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Category{}, nil),
+			mockClient.MockCategories.EXPECT().List(gomock.Any(), gomock.Any()).Return(reread, rereadErr),
+		)
+		mockClient.MockCategories.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, in *prismModels.Category) (*prismModels.Category, error) {
+				require.NotNil(t, in.ProjectExtId)
+				assert.Equal(t, targetProjectExtID, *in.ProjectExtId)
+				return nil, categoryAcceptedErr("CTGRS-50023")
+			},
+		)
+		return mockClient
+	}
+
+	t.Run("adopts the category the project owns", func(t *testing.T) {
+		mockClient := setup(t, []prismModels.Category{
+			category("other-project-category", ptr.To("other-project")),
+			category("existing-project-category", ptr.To(targetProjectExtID)),
+		}, nil)
+
+		got, err := GetOrCreateCategoriesForProject(context.Background(), mockClient.Client, ids, ptr.To(targetProjectExtID))
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, "existing-project-category", *got[0].ExtId)
+		assert.Equal(t, targetProjectExtID, *got[0].ProjectExtId)
+	})
+
+	t.Run("fails terminally when no existing category is usable for the project", func(t *testing.T) {
+		mockClient := setup(t, []prismModels.Category{
+			category("other-project-category", ptr.To("other-project")),
+		}, nil)
+
+		_, err := GetOrCreateCategoriesForProject(context.Background(), mockClient.Client, ids, ptr.To(targetProjectExtID))
+		require.Error(t, err)
+		assert.True(t, services.IsTerminalError(err))
+		assert.False(t, isRetryableAPIError(err))
+	})
+
+	t.Run("retries when re-reading the existing category fails", func(t *testing.T) {
+		mockClient := setup(t, nil, &converged.APIError{Kind: converged.ErrInternal, StatusCode: 503})
+
+		_, err := GetOrCreateCategoriesForProject(context.Background(), mockClient.Client, ids, ptr.To(targetProjectExtID))
+		require.Error(t, err)
+		assert.False(t, services.IsAcceptedError(err))
+		assert.True(t, isRetryableAPIError(err))
+	})
+}
+
+func TestGetOrCreateCategories_AlreadyExistsTextWithoutCodeIsNotAdopted(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
 	ctx := context.Background()
 	mockClient := NewMockConvergedClient(ctrl)
-	targetProjectExtID := "target-project"
-	existingCategoryExtID := "existing-project-category"
 	ids := []*infrav1.NutanixCategoryIdentifier{{
 		Key:   infrav1.DefaultCAPICategoryKeyForName,
 		Value: "my-cluster",
 	}}
 
 	mockClient.MockCategories.EXPECT().List(ctx, gomock.Any()).Return([]prismModels.Category{}, nil)
-	mockClient.MockCategories.EXPECT().Create(ctx, gomock.Any()).DoAndReturn(
-		func(_ context.Context, in *prismModels.Category) (*prismModels.Category, error) {
-			require.NotNil(t, in.ProjectExtId)
-			assert.Equal(t, targetProjectExtID, *in.ProjectExtId)
-			return nil, errors.New("400 InvalidArgument: Operation failed as a category with the provided key and value already exists with extId: " + existingCategoryExtID)
-		},
-	)
+	mockClient.MockCategories.EXPECT().Create(ctx, gomock.Any()).Return(nil,
+		errors.New("400 InvalidArgument: Operation failed as a category with the provided key and value already exists with extId: message-ext-id"))
 
-	got, err := GetOrCreateCategoriesForProject(ctx, mockClient.Client, ids, ptr.To(targetProjectExtID))
-	require.NoError(t, err)
-	require.Len(t, got, 1)
-	require.NotNil(t, got[0])
-	assert.Equal(t, existingCategoryExtID, *got[0].ExtId)
-	assert.Equal(t, targetProjectExtID, *got[0].ProjectExtId)
+	got, err := GetOrCreateCategories(ctx, mockClient.Client, ids)
+	require.Error(t, err)
+	assert.Empty(t, got)
+	assert.Contains(t, err.Error(), "failed to create category with key")
 }
 
 func TestGetOrCreateCategories_CreateFailure(t *testing.T) {

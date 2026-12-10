@@ -117,7 +117,7 @@ func setupTestEnvironment() (client.Client, error) {
 	_ = teardownTestEnvironment()
 
 	provider := cluster.NewProvider(cluster.ProviderWithDocker())
-	err := provider.Create(kindClusterName, cluster.CreateWithNodeImage("kindest/node:v1.29.2"))
+	err := provider.Create(kindClusterName, cluster.CreateWithNodeImage("kindest/node:v1.37.0"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Kind cluster: %w", err)
 	}

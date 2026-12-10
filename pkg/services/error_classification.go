@@ -525,6 +525,34 @@ func IsAcceptedError(err error) bool {
 	return ClassifyError(err) == ClassAccepted
 }
 
+// gpuShortageCodes are the codes AHV returns when the GPUs a VM asks for are not
+// free. VMM-30804 is VM_GPU_INSUFFICIENT_RESOURCES_ERROR. VMM-31304
+// (RESOURCE_SHORTAGE_ERROR, "insufficient available PCIe devices") is what AHV
+// returns at power-on for both passthrough GPUs and vGPUs, but it covers any PCIe
+// device, so callers must only treat it as a GPU shortage for VMs that request GPUs.
+var gpuShortageCodes = map[string]bool{"VMM-30804": true, "VMM-31304": true}
+
+// IsGPUInsufficientResources reports whether a VM create or power-on failed
+// because no matching GPU was free, so callers can wait for one (as for
+// ErrNoAvailableGPUs) instead of failing terminally. Any other terminal code
+// except VMM-10000 wins.
+func IsGPUInsufficientResources(err error) bool {
+	if err == nil || IsTerminalError(err) {
+		return false
+	}
+	var found bool
+	for _, m := range prismCodes(err) {
+		if gpuShortageCodes[m.Code] {
+			found = true
+			continue
+		}
+		if class, ok := lookupCode(m.Code); ok && class == ClassTerminal && m.Code != "VMM-10000" {
+			return false
+		}
+	}
+	return found
+}
+
 func prismCodes(err error) []converged.PrismMessage {
 	var out []converged.PrismMessage
 
@@ -623,9 +651,19 @@ func classFromCodes(codes []converged.PrismMessage) (ErrorClass, bool) {
 	return ClassUnknown, false
 }
 
+// onlyVMM10000 reports whether every valid code is VMM-10000. Parent and child
+// tasks often both report it, so duplicates still count as "only".
 func onlyVMM10000(codes []converged.PrismMessage) bool {
 	valid := validCodes(codes)
-	return len(valid) == 1 && valid[0].Code == "VMM-10000"
+	if len(valid) == 0 {
+		return false
+	}
+	for _, m := range valid {
+		if m.Code != "VMM-10000" {
+			return false
+		}
+	}
+	return true
 }
 
 func isTaskFailure(err error) bool {

@@ -89,12 +89,20 @@ func Test_isRetryableAPIError(t *testing.T) {
 			expected: false,
 		},
 		{
-			name: "accepted is not retryable",
+			name: "accepted is retryable so the next reconcile re-reads the state",
 			err: &converged.APIError{
 				StatusCode:   409,
 				PrismMessage: []converged.PrismMessage{{Code: "VMM-30101", Message: "already exists"}},
 			},
-			expected: false,
+			expected: true,
+		},
+		{
+			name: "category already exists is retryable",
+			err: &converged.APIError{
+				StatusCode:   409,
+				PrismMessage: []converged.PrismMessage{{Code: "CTGRS-50002", Message: "category exists"}},
+			},
+			expected: true,
 		},
 		{
 			name: "HTTP 500 with VMM-10000 is retryable",
@@ -336,6 +344,35 @@ func TestEnrichTaskErrorWithFailedSubtasks(t *testing.T) {
 		for i := 0; i < maxSubtaskMessages; i++ {
 			assert.Equal(t, fmt.Sprintf("reason-%d", i), enriched.Children[i].Message)
 		}
+	})
+
+	t.Run("collects a terminal code past the message cap", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockClient := NewMockConvergedClient(ctrl)
+		failedStatus := prismModels.TASKSTATUS_FAILED
+		children := make([]prismModels.Task, maxSubtaskMessages+1)
+		for i := range children {
+			children[i] = prismModels.Task{
+				ExtId:                ptr.To(fmt.Sprintf("child-%d", i)),
+				Status:               &failedStatus,
+				OperationDescription: ptr.To("Place VM"),
+				ErrorMessages:        []prismErrors.AppMessage{{Code: ptr.To("VMM-10011"), Message: ptr.To(fmt.Sprintf("reason-%d", i))}},
+			}
+		}
+		children[maxSubtaskMessages].ErrorMessages = []prismErrors.AppMessage{{Code: ptr.To("VMM-34418"), Message: ptr.To("no schedulable host")}}
+		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return(children, nil)
+		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{}, nil).AnyTimes()
+
+		parentTaskErr := &converged.TaskFailedError{TaskUUID: parentUUID, Messages: []converged.PrismMessage{{Code: "VMM-10011"}}}
+		err := enrichTaskErrorWithFailedSubtasks(context.Background(), mockClient.Client, parentUUID, parentTaskErr)
+		var enriched *services.EnrichedTaskError
+		require.True(t, errors.As(err, &enriched))
+		assert.Len(t, enriched.Details, maxSubtaskMessages)
+		assert.NotContains(t, err.Error(), "no schedulable host")
+		assert.Equal(t, services.ClassTerminal, services.ClassifyError(err))
+		assert.False(t, isRetryableAPIError(err))
 	})
 
 	t.Run("stops walking at max depth", func(t *testing.T) {

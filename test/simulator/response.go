@@ -103,7 +103,13 @@ func newErrorResponse(errorGroup, code, message string) *prismerror.ErrorRespons
 // 404 as NotFound, 429 as RateLimit and 5xx as Internal from the status
 // alone; errorGroup is consulted for other statuses.
 func writeError(w http.ResponseWriter, status int, errorGroup, message string) {
-	writeJSON(w, status, "", errorEnvelope{Data: newErrorResponse(errorGroup, fmt.Sprintf("SIM-%d", status), message)})
+	writeErrorWithCode(w, status, errorGroup, fmt.Sprintf("SIM-%d", status), message)
+}
+
+// writeErrorWithCode writes a v4-style error response with a real Prism code,
+// for responses CAPX classifies by code.
+func writeErrorWithCode(w http.ResponseWriter, status int, errorGroup, code, message string) {
+	writeJSON(w, status, "", errorEnvelope{Data: newErrorResponse(errorGroup, code, message)})
 }
 
 func writeNotFound(w http.ResponseWriter, kind, extID string) {
