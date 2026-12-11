@@ -126,9 +126,26 @@ func IsControlPlaneMachine(nma *infrav1.NutanixMachine) bool {
 	return ok
 }
 
+// ClusterName returns the owning CAPI Cluster name, which is the value of the
+// cluster.x-k8s.io/cluster-name label. It can differ from the NutanixCluster name
+// (e.g. on ClusterClass clusters). Falls back to the cluster-name label on the
+// NutanixCluster when the owner Cluster is not populated on the context.
+func (clctx *ClusterContext) ClusterName() string {
+	if clctx.Cluster != nil && clctx.Cluster.Name != "" {
+		return clctx.Cluster.Name
+	}
+	if clctx.NutanixCluster != nil {
+		return clctx.NutanixCluster.Labels[capiv1beta2.ClusterNameLabel]
+	}
+	return ""
+}
+
 // GetNutanixMachinesInCluster gets a cluster's NutanixMachine resources.
 func (clctx *ClusterContext) GetNutanixMachinesInCluster(client ctlclient.Client) ([]*infrav1.NutanixMachine, error) {
-	clusterName := clctx.NutanixCluster.Name
+	clusterName := clctx.ClusterName()
+	if clusterName == "" {
+		return nil, fmt.Errorf("cannot determine CAPI cluster name for NutanixCluster %s", clctx.NutanixCluster.GetNamespacedName())
+	}
 	clusterNamespace := clctx.NutanixCluster.Namespace
 	labels := map[string]string{capiv1beta2.ClusterNameLabel: clusterName}
 	machineList := &infrav1.NutanixMachineList{}

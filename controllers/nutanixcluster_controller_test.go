@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	credentialtypes "github.com/nutanix-cloud-native/prism-go-client/environment/credentials"
 	. "github.com/onsi/ginkgo/v2"
@@ -40,6 +41,7 @@ import (
 	"sigs.k8s.io/cluster-api/util"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	ctrlutil "sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -50,6 +52,62 @@ import (
 	mockk8sclient "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/mocks/k8sclient"
 	nctx "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/context"
 )
+
+func TestNutanixClusterReconciler_reconcileDelete_waitsForMachinesWithDivergentNames(t *testing.T) {
+	// ClusterClass: CAPI Cluster name differs from NutanixCluster name. Machines are labeled
+	// with the Cluster name; delete must wait on that label, not the infra object name.
+	scheme := runtime.NewScheme()
+	require.NoError(t, infrav1.AddToScheme(scheme))
+	require.NoError(t, capiv1beta2.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	capiClusterName := "t2n1-15"
+	ntnxClusterName := "t2n1-15-8m874"
+	now := metav1.Now()
+
+	ntnxCluster := &infrav1.NutanixCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              ntnxClusterName,
+			Namespace:         "default",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{infrav1.NutanixClusterFinalizer},
+			Labels:            map[string]string{capiv1beta2.ClusterNameLabel: capiClusterName},
+		},
+	}
+	capiCluster := &capiv1beta2.Cluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      capiClusterName,
+			Namespace: "default",
+		},
+	}
+	ntnxMachine := &infrav1.NutanixMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "worker-1",
+			Namespace: "default",
+			Labels: map[string]string{
+				capiv1beta2.ClusterNameLabel: capiClusterName,
+			},
+		},
+	}
+
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ntnxCluster, capiCluster, ntnxMachine).Build()
+
+	reconciler := &NutanixClusterReconciler{
+		Client: client,
+		Scheme: scheme,
+	}
+	rctx := &nctx.ClusterContext{
+		Context:        context.Background(),
+		Cluster:        capiCluster,
+		NutanixCluster: ntnxCluster,
+	}
+
+	result, err := reconciler.reconcileDelete(rctx)
+	require.NoError(t, err)
+	assert.Equal(t, reconcile.Result{RequeueAfter: 5 * time.Second}, result)
+	assert.True(t, ctrlutil.ContainsFinalizer(ntnxCluster, infrav1.NutanixClusterFinalizer),
+		"finalizer must remain while labeled NutanixMachines still exist")
+}
 
 func TestNutanixClusterReconciler_ConvergedClientCacheDeletion(t *testing.T) {
 	t.Run("should delete converged client from cache during cluster deletion", func(t *testing.T) {

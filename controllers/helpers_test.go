@@ -843,6 +843,17 @@ func TestDetachVolumeGroupsFromVM(t *testing.T) {
 	})
 }
 
+func TestCapiClusterNameForNutanixCluster(t *testing.T) {
+	labeled := &infrav1.NutanixCluster{ObjectMeta: metav1.ObjectMeta{
+		Name:   "t2n1-15-8m874",
+		Labels: map[string]string{capiv1beta2.ClusterNameLabel: "t2n1-15"},
+	}}
+	assert.Equal(t, "t2n1-15", capiClusterNameForNutanixCluster(labeled))
+
+	unlabeled := &infrav1.NutanixCluster{ObjectMeta: metav1.ObjectMeta{Name: "t2n1-15"}}
+	assert.Equal(t, "t2n1-15", capiClusterNameForNutanixCluster(unlabeled))
+}
+
 func TestGetVMUUID(t *testing.T) {
 	validUUID := "550e8400-e29b-41d4-a716-446655440000"
 	invalidUUID := "not-a-valid-uuid"

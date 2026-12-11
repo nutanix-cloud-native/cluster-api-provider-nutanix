@@ -15,9 +15,11 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/onsi/gomega/format"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/clientcmd"
@@ -164,15 +166,66 @@ func setupTestEnvironment() (client.Client, error) {
 		return nil, fmt.Errorf("failed to create client: %w", err)
 	}
 
+	// clusterctl.Init returns before CAPX webhooks are reachable. Creating
+	// ClusterClass objects or NMTs too early fails with connection refused.
+	ctx := context.Background()
+	if err := waitForCAPXWebhook(ctx, clnt); err != nil {
+		return nil, fmt.Errorf("CAPX webhook not ready: %w", err)
+	}
+
 	objects := getClusterClassObjects()
 	for _, obj := range objects {
-		if err := clnt.Create(context.Background(), obj); err != nil {
-			fmt.Printf("failed to create object %s: %s\n\n", obj, err)
-			continue
+		if err := createWithWebhookRetry(ctx, clnt, obj); err != nil {
+			return nil, fmt.Errorf("failed to create object %s: %w", obj.GetName(), err)
 		}
 	}
 
 	return clnt, nil
+}
+
+// webhookUnreachable reports transient admission failures while the CAPX or CAPI
+// webhook endpoints are still coming up after clusterctl.Init.
+func webhookUnreachable(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "no endpoints available") ||
+		strings.Contains(msg, "service unavailable") ||
+		strings.Contains(msg, "failed calling webhook")
+}
+
+// waitForCAPXWebhook probes the NutanixMachineTemplate mutating webhook until it
+// accepts a create, so later tests do not race the controller-manager rollout.
+func waitForCAPXWebhook(ctx context.Context, clnt client.Client) error {
+	return wait.PollUntilContextTimeout(ctx, 2*time.Second, 3*time.Minute, true, func(ctx context.Context) (bool, error) {
+		probe := newValidNMT("webhook-ready-probe")
+		err := clnt.Create(ctx, probe)
+		if err == nil {
+			_ = clnt.Delete(ctx, probe)
+			return true, nil
+		}
+		if apierrors.IsAlreadyExists(err) {
+			return true, nil
+		}
+		// Keep polling until a create is accepted; transient webhook and CRD
+		// establishment races both show up as create failures here.
+		return false, nil
+	})
+}
+
+func createWithWebhookRetry(ctx context.Context, clnt client.Client, obj client.Object) error {
+	return wait.PollUntilContextTimeout(ctx, 2*time.Second, 3*time.Minute, true, func(ctx context.Context) (bool, error) {
+		err := clnt.Create(ctx, obj)
+		if err == nil || apierrors.IsAlreadyExists(err) {
+			return true, nil
+		}
+		if webhookUnreachable(err) {
+			return false, nil
+		}
+		return false, err
+	})
 }
 
 func getObjectsFromYAML(filename string) ([]client.Object, error) {
@@ -413,7 +466,9 @@ var _ = Describe("NutanixMachineTemplate Defaulting Webhook", Ordered, func() {
 			_ = clnt.Delete(context.Background(), nmt)
 		})
 
-		Expect(clnt.Create(context.Background(), nmt)).To(Succeed())
+		Eventually(func() error {
+			return clnt.Create(context.Background(), nmt)
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
 
 		var fetched v1beta1.NutanixMachineTemplate
 		Expect(clnt.Get(context.Background(), client.ObjectKeyFromObject(nmt), &fetched)).To(Succeed())
@@ -429,7 +484,9 @@ var _ = Describe("NutanixMachineTemplate Defaulting Webhook", Ordered, func() {
 
 		// Brownfield object is accepted because the webhook sets placeholder
 		// before CEL validation.
-		Expect(clnt.Create(context.Background(), nmt)).To(Succeed())
+		Eventually(func() error {
+			return clnt.Create(context.Background(), nmt)
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
 
 		var fetched v1beta1.NutanixMachineTemplate
 		Expect(clnt.Get(context.Background(), client.ObjectKeyFromObject(nmt), &fetched)).To(Succeed())
@@ -443,7 +500,9 @@ var _ = Describe("NutanixMachineTemplate Defaulting Webhook", Ordered, func() {
 			_ = clnt.Delete(context.Background(), nmt)
 		})
 
-		Expect(clnt.Create(context.Background(), nmt)).To(Succeed())
+		Eventually(func() error {
+			return clnt.Create(context.Background(), nmt)
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
 
 		var fetched v1beta1.NutanixMachineTemplate
 		Expect(clnt.Get(context.Background(), client.ObjectKeyFromObject(nmt), &fetched)).To(Succeed())

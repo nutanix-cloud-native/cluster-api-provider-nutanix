@@ -466,10 +466,7 @@ func (r *NutanixClusterReconciler) reconcileVHADomains(rctx *nctx.ClusterContext
 // clusterName returns the owning CAPI Cluster name, falling back to the cluster-name label on the
 // NutanixCluster when the owner Cluster is not populated on the context.
 func (r *NutanixClusterReconciler) clusterName(rctx *nctx.ClusterContext) string {
-	if rctx.Cluster != nil && rctx.Cluster.Name != "" {
-		return rctx.Cluster.Name
-	}
-	return rctx.NutanixCluster.Labels[capiv1beta2.ClusterNameLabel]
+	return rctx.ClusterName()
 }
 
 // collectClusterMetroNames returns the unique NutanixMetro names referenced by the cluster's

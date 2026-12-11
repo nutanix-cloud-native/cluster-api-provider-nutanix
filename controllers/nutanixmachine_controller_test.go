@@ -2102,7 +2102,124 @@ func expectDeleteTaskRunning(mock *MockConvergedClientWrapper, taskUUID string) 
 	}, nil)
 }
 
+func TestNutanixMachineReconciler_Reconcile_deleteWhenNutanixClusterGone(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, infrav1.AddToScheme(scheme))
+	require.NoError(t, capiv1beta2.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	now := metav1.Now()
+	machineUID := apitypes.UID(uuid.New().String())
+	machine := &capiv1beta2.Machine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-vm",
+			Namespace: "default",
+			UID:       machineUID,
+			Labels: map[string]string{
+				capiv1beta2.ClusterNameLabel: "t2n1-15",
+			},
+		},
+	}
+	cluster := &capiv1beta2.Cluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "t2n1-15",
+			Namespace: "default",
+		},
+		Spec: capiv1beta2.ClusterSpec{
+			InfrastructureRef: capiv1beta2.ContractVersionedObjectReference{
+				APIGroup: infrav1.GroupVersion.Group,
+				Kind:     infrav1.NutanixClusterKind,
+				Name:     "t2n1-15-8m874",
+			},
+		},
+	}
+	ntnxMachine := &infrav1.NutanixMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "test-machine",
+			Namespace:         "default",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{infrav1.NutanixMachineFinalizer, infrav1.DeprecatedNutanixMachineFinalizer},
+			Labels: map[string]string{
+				capiv1beta2.ClusterNameLabel: "t2n1-15",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: capiv1beta2.GroupVersion.String(),
+				Kind:       "Machine",
+				Name:       machine.Name,
+				UID:        machineUID,
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: infrav1.NutanixMachineSpec{
+			VCPUsPerSocket: int32(minVCPUsPerSocket),
+			MemorySize:     minMachineMemorySize,
+			SystemDiskSize: minMachineSystemDiskSize,
+			VCPUSockets:    int32(minVCPUSockets),
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(machine, cluster, ntnxMachine).Build()
+	reconciler := &NutanixMachineReconciler{Client: fakeClient, Scheme: scheme}
+
+	result, err := reconciler.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: client.ObjectKey{Namespace: ntnxMachine.Namespace, Name: ntnxMachine.Name},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, reconcile.Result{}, result)
+
+	updated := &infrav1.NutanixMachine{}
+	err = fakeClient.Get(context.Background(), client.ObjectKeyFromObject(ntnxMachine), updated)
+	assert.True(t, apierrors.IsNotFound(err), "expected NutanixMachine to be fully deleted after finalizer removal, got: %v", err)
+}
+
 func TestNutanixMachineReconciler_ReconcileDelete(t *testing.T) {
+	t.Run("should keep finalizers when NutanixCluster is gone and a VM is recorded", func(t *testing.T) {
+		vmUUID := "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+		ntnxMachine := &infrav1.NutanixMachine{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "test-machine",
+				Namespace:  "default",
+				Finalizers: []string{infrav1.NutanixMachineFinalizer},
+			},
+			Status: infrav1.NutanixMachineStatus{VmUUID: vmUUID},
+		}
+
+		rctx := &nctx.MachineContext{
+			Context:        context.Background(),
+			Machine:        &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: "test-vm"}},
+			NutanixMachine: ntnxMachine,
+		}
+
+		result, err := (&NutanixMachineReconciler{}).reconcileDelete(rctx)
+		assert.NoError(t, err)
+		assert.Equal(t, reconcile.Result{RequeueAfter: nutanixClusterGoneRequeueAfter}, result)
+		assert.Contains(t, ntnxMachine.Finalizers, infrav1.NutanixMachineFinalizer)
+		cond := v1beta1conditions.Get(ntnxMachine, infrav1.VMProvisionedCondition)
+		require.NotNil(t, cond)
+		assert.Equal(t, infrav1.DeletionFailed, cond.Reason)
+	})
+
+	t.Run("should remove finalizers when NutanixCluster is gone and no VM is recorded", func(t *testing.T) {
+		ntnxMachine := &infrav1.NutanixMachine{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "test-machine",
+				Namespace:  "default",
+				Finalizers: []string{infrav1.NutanixMachineFinalizer, infrav1.DeprecatedNutanixMachineFinalizer},
+			},
+		}
+
+		rctx := &nctx.MachineContext{
+			Context:        context.Background(),
+			Machine:        &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: "test-vm"}},
+			NutanixMachine: ntnxMachine,
+		}
+
+		result, err := (&NutanixMachineReconciler{}).reconcileDelete(rctx)
+		assert.NoError(t, err)
+		assert.Equal(t, reconcile.Result{}, result)
+		assert.Empty(t, ntnxMachine.Finalizers)
+	})
+
 	t.Run("should handle empty VM UUID by removing finalizers", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
@@ -6805,6 +6922,157 @@ func TestNutanixMachineReconciler_buildDeployParamsFromProfile_CategoryErrorHand
 		assert.Nil(t, rctx.NutanixMachine.Status.FailureReason)
 		assert.Nil(t, rctx.NutanixMachine.Status.FailureMessage)
 	})
+}
+
+func TestNutanixMachineReconciler_buildDeployNicsFromProfile(t *testing.T) {
+	regularNic := func(extID string) vmmModels.VmProfileNic {
+		nic := vmmModels.NewVmProfileNic()
+		nic.ExtId = ptr.To(extID)
+		return *nic
+	}
+	dpOffloadNic := func(extID string) vmmModels.VmProfileNic {
+		nic := vmmModels.NewVmProfileNic()
+		nic.ExtId = ptr.To(extID)
+		backing := vmmModels.NewVmProfileDpOffloadNicBackingInfo()
+		backing.NicProfileReference = vmmModels.NewNicProfileReference()
+		require.NoError(t, nic.SetBackingInfo(*backing))
+		return *nic
+	}
+	profileWith := func(nics ...vmmModels.VmProfileNic) *vmmModels.VmProfile {
+		profile := vmmModels.NewVmProfile()
+		profile.VmConfiguration = vmmModels.NewVmProfileVmConfiguration()
+		profile.VmConfiguration.Nics = nics
+		return profile
+	}
+	newMachineContext := func() *nctx.MachineContext {
+		return &nctx.MachineContext{
+			Context:        context.Background(),
+			NutanixMachine: &infrav1.NutanixMachine{},
+		}
+	}
+
+	type deployNic struct {
+		profileNicExtID string
+		subnetUUID      string
+	}
+	toDeployNics := func(nics []vmmModels.VmProfileDeployVmNic) []deployNic {
+		out := make([]deployNic, len(nics))
+		for i, nic := range nics {
+			out[i].profileNicExtID = ptr.Deref(nic.VmProfileNicExtId, "")
+			if nic.Subnet != nil {
+				out[i].subnetUUID = ptr.Deref(nic.Subnet.ExtId, "")
+			}
+		}
+		return out
+	}
+
+	tests := []struct {
+		name        string
+		profile     *vmmModels.VmProfile
+		subnetUUIDs []string
+		want        []deployNic
+		wantErr     string
+	}{
+		{
+			name:        "profile without NICs deploys no NICs",
+			profile:     &vmmModels.VmProfile{},
+			subnetUUIDs: []string{"subnet-1"},
+			want:        nil,
+		},
+		{
+			name:        "maps each subnet to the regular NIC at the same index",
+			profile:     profileWith(regularNic("nic-1"), regularNic("nic-2")),
+			subnetUUIDs: []string{"subnet-1", "subnet-2"},
+			want:        []deployNic{{"nic-1", "subnet-1"}, {"nic-2", "subnet-2"}},
+		},
+		{
+			name:        "deploys only as many regular NICs as subnets",
+			profile:     profileWith(regularNic("nic-1"), regularNic("nic-2")),
+			subnetUUIDs: []string{"subnet-1"},
+			want:        []deployNic{{"nic-1", "subnet-1"}},
+		},
+		{
+			name:        "deploys a DP-offload NIC without a subnet alongside the regular NIC",
+			profile:     profileWith(regularNic("nic-1"), dpOffloadNic("dp-1")),
+			subnetUUIDs: []string{"subnet-1"},
+			want:        []deployNic{{"nic-1", "subnet-1"}, {"dp-1", ""}},
+		},
+		{
+			name:        "gives the subnet to the regular NIC when the DP-offload NIC comes first",
+			profile:     profileWith(dpOffloadNic("dp-1"), regularNic("nic-1")),
+			subnetUUIDs: []string{"subnet-1"},
+			want:        []deployNic{{"dp-1", ""}, {"nic-1", "subnet-1"}},
+		},
+		{
+			name:        "gives remaining subnets to DP-offload NICs after the regular NICs",
+			profile:     profileWith(dpOffloadNic("dp-1"), regularNic("nic-1")),
+			subnetUUIDs: []string{"subnet-1", "subnet-2"},
+			want:        []deployNic{{"dp-1", "subnet-2"}, {"nic-1", "subnet-1"}},
+		},
+		{
+			name:        "fails when there are more subnets than profile NICs",
+			profile:     profileWith(regularNic("nic-1"), dpOffloadNic("dp-1")),
+			subnetUUIDs: []string{"subnet-1", "subnet-2", "subnet-3"},
+			wantErr:     "vmProfile has 2 NICs but 3 subnets provided",
+		},
+		{
+			name:        "fails when a deployed DP-offload NIC has no extId",
+			profile:     profileWith(regularNic("nic-1"), dpOffloadNic("")),
+			subnetUUIDs: []string{"subnet-1"},
+			wantErr:     "vmProfile NIC extId missing for nic index 1",
+		},
+		{
+			name:        "ignores a missing extId on a regular NIC that is not deployed",
+			profile:     profileWith(regularNic("nic-1"), regularNic("")),
+			subnetUUIDs: []string{"subnet-1"},
+			want:        []deployNic{{"nic-1", "subnet-1"}},
+		},
+	}
+
+	t.Run("detects a DP-offload NIC in a VM profile decoded from the API", func(t *testing.T) {
+		profileJSON := `{
+			"extId": "profile-1",
+			"vmConfiguration": {
+				"nics": [
+					{"extId": "nic-1"},
+					{
+						"extId": "dp-1",
+						"$backingInfoItemDiscriminator": "vmm.v4.ahv.config.VmProfileDpOffloadNicBackingInfo",
+						"backingInfo": {
+							"$objectType": "vmm.v4.ahv.config.VmProfileDpOffloadNicBackingInfo",
+							"nicProfileReference": {"extId": "np-bf3-offload"}
+						}
+					}
+				]
+			}
+		}`
+		profile := vmmModels.NewVmProfile()
+		require.NoError(t, json.Unmarshal([]byte(profileJSON), profile))
+
+		nics, err := (&NutanixMachineReconciler{}).buildDeployNicsFromProfile(newMachineContext(), "test-vm", []string{"subnet-1"}, profile)
+		require.NoError(t, err)
+		assert.Equal(t, []deployNic{{"nic-1", "subnet-1"}, {"dp-1", ""}}, toDeployNics(nics))
+	})
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rctx := newMachineContext()
+			reconciler := &NutanixMachineReconciler{}
+
+			nics, err := reconciler.buildDeployNicsFromProfile(rctx, "test-vm", tt.subnetUUIDs, tt.profile)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.NotNil(t, rctx.NutanixMachine.Status.FailureReason)
+				return
+			}
+			require.NoError(t, err)
+			if tt.want == nil {
+				assert.Empty(t, nics)
+				return
+			}
+			assert.Equal(t, tt.want, toDeployNics(nics))
+		})
+	}
 }
 
 func TestNutanixMachineReconciler_assignAddressesToMachine(t *testing.T) {
