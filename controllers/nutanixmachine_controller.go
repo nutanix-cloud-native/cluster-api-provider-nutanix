@@ -70,6 +70,8 @@ import (
 	prismclientv3 "github.com/nutanix-cloud-native/prism-go-client/v3"
 )
 
+const nutanixClusterGoneRequeueAfter = 1 * time.Minute
+
 var (
 	minMachineSystemDiskSize resource.Quantity
 	minMachineDataDiskSize   resource.Quantity
@@ -330,10 +332,16 @@ func (r *NutanixMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		Namespace: cluster.Namespace,
 		Name:      cluster.Spec.InfrastructureRef.Name,
 	}
+	machineDeleting := !ntxMachine.DeletionTimestamp.IsZero()
 	err = r.Get(ctx, nclKey, ntxCluster)
 	if err != nil {
-		log.Error(err, "Waiting for NutanixCluster")
-		return reconcile.Result{}, nil
+		if !apierrors.IsNotFound(err) || !machineDeleting {
+			log.Error(err, "Waiting for NutanixCluster")
+			return reconcile.Result{}, nil
+		}
+		log.Info("NutanixCluster not found while NutanixMachine is deleting")
+		ntxCluster = nil
+		err = nil
 	}
 
 	// Initialize the patch helper.
@@ -344,17 +352,22 @@ func (r *NutanixMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	log.Info(fmt.Sprintf("Reconciling NutanixMachine %s in namespace %s", ntxMachine.Name, ntxMachine.Namespace))
-	// Create a Nutanix client for the NutanixCluster.
-	v3Client, err := getPrismCentralClientForCluster(ctx, ntxCluster, r.SecretInformer, r.ConfigMapInformer)
-	if err != nil {
-		log.Error(err, "error occurred while fetching prism central client")
-		return reconcile.Result{}, err
-	}
 
-	convergedClient, err := getPrismCentralConvergedV4ClientForCluster(ctx, ntxCluster, r.SecretInformer, r.ConfigMapInformer)
-	if err != nil {
-		log.Error(err, "error occurred while fetching prism central converged client")
-		return reconcile.Result{}, err
+	var v3Client *prismclientv3.Client
+	var convergedClient *v4Converged.Client
+	if ntxCluster != nil {
+		// Create a Nutanix client for the NutanixCluster.
+		v3Client, err = getPrismCentralClientForCluster(ctx, ntxCluster, r.SecretInformer, r.ConfigMapInformer)
+		if err != nil {
+			log.Error(err, "error occurred while fetching prism central client")
+			return reconcile.Result{}, err
+		}
+
+		convergedClient, err = getPrismCentralConvergedV4ClientForCluster(ctx, ntxCluster, r.SecretInformer, r.ConfigMapInformer)
+		if err != nil {
+			log.Error(err, "error occurred while fetching prism central converged client")
+			return reconcile.Result{}, err
+		}
 	}
 
 	rctx := &nctx.MachineContext{
@@ -371,9 +384,14 @@ func (r *NutanixMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	defer func() {
 		if err == nil {
 			// Always attempt to Patch the NutanixMachine object and its status after each reconciliation.
-			if err := patchHelper.Patch(ctx, ntxMachine); err != nil {
-				log.Error(err, "failed to patch NutanixMachine")
-				reterr = kerrors.NewAggregate([]error{reterr, err})
+			// Once the last finalizer is removed the object can be gone before the patch lands.
+			if patchErr := patchHelper.Patch(ctx, ntxMachine); patchErr != nil {
+				objectGone := machineDeleting && len(ntxMachine.Finalizers) == 0 &&
+					kerrors.FilterOut(errors.Cause(patchErr), apierrors.IsNotFound) == nil
+				if !objectGone {
+					log.Error(patchErr, "failed to patch NutanixMachine")
+					reterr = kerrors.NewAggregate([]error{reterr, patchErr})
+				}
 			}
 			log.V(1).Info(fmt.Sprintf("Patched NutanixMachine. Spec: %+v. Status: %+v.",
 				ntxMachine.Spec, ntxMachine.Status))
@@ -383,7 +401,7 @@ func (r *NutanixMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}()
 
 	// Handle deleted machines
-	if !ntxMachine.DeletionTimestamp.IsZero() {
+	if machineDeleting {
 		return r.reconcileDelete(rctx)
 	}
 
@@ -412,6 +430,28 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 		errorMsg := fmt.Errorf("failed to get VM UUID during delete: %w", err)
 		log.Error(errorMsg, "failed to delete VM")
 		return reconcile.Result{}, errorMsg
+	}
+
+	// Without the NutanixCluster there are no Prism credentials, so a recorded VM cannot be
+	// deleted. Dropping the finalizer in that case would leak the VM, so keep it and surface
+	// the problem for an operator.
+	if rctx.NutanixCluster == nil {
+		if vmUUID == "" {
+			log.Info(fmt.Sprintf("NutanixCluster is gone and no VM was recorded for %s; removing finalizers", vmName))
+			ctrlutil.RemoveFinalizer(rctx.NutanixMachine, infrav1.NutanixMachineFinalizer)
+			ctrlutil.RemoveFinalizer(rctx.NutanixMachine, infrav1.DeprecatedNutanixMachineFinalizer)
+			return reconcile.Result{}, nil
+		}
+		errorMsg := fmt.Sprintf("cannot delete VM %s with UUID %s: NutanixCluster no longer exists, so Prism Central credentials are unavailable", vmName, vmUUID)
+		log.Info(errorMsg)
+		v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.DeletionFailed, capiv1beta1.ConditionSeverityError, "%s", errorMsg)
+		v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+			Type:    string(infrav1.VMProvisionedCondition),
+			Status:  metav1.ConditionFalse,
+			Reason:  infrav1.DeletionFailed,
+			Message: errorMsg,
+		})
+		return reconcile.Result{RequeueAfter: nutanixClusterGoneRequeueAfter}, nil
 	}
 
 	return r.continueVMDeletion(rctx, vmUUID, true)
