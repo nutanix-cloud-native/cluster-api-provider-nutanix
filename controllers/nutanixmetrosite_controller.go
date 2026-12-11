@@ -165,7 +165,7 @@ func (r *NutanixMetroSiteReconciler) mapNutanixClusterToNutanixMetroSite() handl
 		mdList := &capiv1beta2.MachineDeploymentList{}
 		if err := r.List(ctx, mdList,
 			client.InNamespace(ntnxCluster.Namespace),
-			client.MatchingLabels{capiv1beta2.ClusterNameLabel: ntnxCluster.Name},
+			client.MatchingLabels{capiv1beta2.ClusterNameLabel: capiClusterNameForNutanixCluster(ntnxCluster)},
 		); err != nil {
 			log.Error(err, "failed to list MachineDeployments while mapping NutanixCluster to MetroSite")
 		} else {

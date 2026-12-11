@@ -1579,6 +1579,15 @@ func countVMVHADomainCategories(mctx *nctx.MachineContext, ctlclient client.Clie
 	return count, nil
 }
 
+// capiClusterNameForNutanixCluster returns the owning CAPI Cluster name from the NutanixCluster's
+// cluster-name label, falling back to the NutanixCluster name when the label is not set.
+func capiClusterNameForNutanixCluster(nc *infrav1.NutanixCluster) string {
+	if name := nc.Labels[capiv1beta2.ClusterNameLabel]; name != "" {
+		return name
+	}
+	return nc.Name
+}
+
 func getPrismCentralClientForCluster(ctx context.Context, cluster *infrav1.NutanixCluster, secretInformer v1.SecretInformer, mapInformer v1.ConfigMapInformer) (*prismclientv3.Client, error) {
 	log := ctrl.LoggerFrom(ctx)
 
