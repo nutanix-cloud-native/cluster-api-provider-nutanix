@@ -1,0 +1,232 @@
+# PrometheusRule for CAPX infrastructure telemetry.
+# Not included in config/default: that kustomization leaves ../prometheus commented
+# out because a plain kind cluster does not install Prometheus Operator CRDs.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: capx-infra-alerts
+  namespace: capx-system
+  labels:
+    control-plane: controller-manager
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: capx.infra
+      rules:
+        - alert: CAPXInfraOperationTerminal
+          # increase() is 0 for a series that appears during the window, so a
+          # first terminal failure also matches the raw counter unless that
+          # series already existed 15 minutes ago. A series that is only new to
+          # Prometheus (first scrape of a new ServiceMonitor, a Prometheus restart
+          # without data, or a scrape gap over 15 minutes) is not a new failure:
+          # the new-series branch requires that this target was scraped
+          # successfully 15 minutes ago, or that the pod started within the last
+          # 20 minutes (a restarted controller only records new failures).
+          expr: |
+            (
+              increase(capx_infra_operation_errors_total{outcome="terminal"}[15m]) > 0
+            )
+            or
+            (
+              (
+                capx_infra_operation_errors_total{outcome="terminal"} > 0
+                unless
+                capx_infra_operation_errors_total{outcome="terminal"} offset 15m
+              )
+              and on (job, instance)
+              (
+                (up offset 15m == 1)
+                or
+                (time() - process_start_time_seconds < 1200)
+              )
+            )
+          labels:
+            severity: warning
+          annotations:
+            summary: CAPX stopped retrying an infrastructure operation
+            description: A NutanixMachine or related object has status.failureReason set. Inspect that status and the controller log. Labels do not contain names, UUIDs, or error text.
+
+        - alert: CAPXInfraOperationRetrying
+          # Two parts:
+          # 1. Start: retryable failures in at least 3 different scrapes within
+          #    5 minutes (changes() counts scrapes where the counter moved), held
+          #    for 2 minutes. A sustained failure fires in about 3-4 minutes. One
+          #    failure, or a retry blip inside one or two scrapes, never fires.
+          # 2. Stay: failed reconciles back off up to --rate-limiter-max-delay
+          #    (15m by default), so later failures can be 15+ minutes apart and
+          #    part 1 stops matching. While this alert is already firing, any
+          #    failure in the last 20 minutes keeps it firing (it reads its own
+          #    ALERTS series). It resolves about 20 minutes after the last failure.
+          # The counter cannot tell a recovery from the wait before the next
+          # retry, so after a short outage that fired, the alert stays up to 20
+          # minutes. Raise the 20m window if --rate-limiter-max-delay is raised
+          # above ~18m.
+          expr: |
+            sum by (resource, operation, class) (
+              changes(capx_infra_operation_errors_total{outcome="retryable"}[5m])
+            ) >= 3
+            or
+            (
+              sum by (resource, operation, class) (
+                increase(capx_infra_operation_errors_total{outcome="retryable"}[20m])
+              ) > 0
+              and on (resource, operation, class)
+              max_over_time(ALERTS{alertname="CAPXInfraOperationRetrying", alertstate="firing"}[5m])
+            )
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: CAPX infrastructure operation still failing
+            description: Prism or a local infrastructure step keeps failing (retryable failures in several scrapes over the last few minutes) and CAPX has not set FailureReason.
+
+        # Sticky CreateVm failures record one retryable sample, then wait 30 minutes
+        # before the next attempt (up to 4 attempts). rate([5m]) goes to zero in that
+        # gap, so CAPXInfraOperationRetrying does not cover this path. increase over
+        # longer than the backoff keeps the alert active while CAPX is still retrying.
+        # The first failed task creates the series at 1, and increase() of a new
+        # series is 0, so the new-series branch catches the first failure. It uses
+        # the same guard as CAPXInfraOperationTerminal against series that are only
+        # new to Prometheus.
+        - alert: CAPXInfraVMCreateRetrying
+          expr: |
+            (
+              increase(
+                capx_infra_operation_errors_total{
+                  resource="nutanixmachine",
+                  operation="vm_create",
+                  outcome="retryable",
+                  class="task_failed"
+                }[35m]
+              ) >= 1
+            )
+            or
+            (
+              (
+                capx_infra_operation_errors_total{
+                  resource="nutanixmachine",
+                  operation="vm_create",
+                  outcome="retryable",
+                  class="task_failed"
+                } > 0
+                unless
+                capx_infra_operation_errors_total{
+                  resource="nutanixmachine",
+                  operation="vm_create",
+                  outcome="retryable",
+                  class="task_failed"
+                } offset 35m
+              )
+              and on (job, instance)
+              (
+                (up offset 35m == 1)
+                or
+                (time() - process_start_time_seconds < 2400)
+              )
+            )
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: CAPX is retrying Prism VM create after a failed task
+            description: A Prism CreateVm task failed. CAPX waits 30 minutes between attempts and allows up to 4 attempts before setting FailureReason=CreateError. Check Prism Central capacity, networking, image, project policy, and related infrastructure so a later attempt can succeed. Labels do not contain machine names or task UUIDs.
+
+        - alert: CAPXInfraVMCreateExhausted
+          # Fourth confirmed CreateVm failure sets FailureReason. Same first-sample
+          # pattern as CAPXInfraOperationTerminal, scoped to vm_create.
+          expr: |
+            (
+              increase(
+                capx_infra_operation_errors_total{
+                  resource="nutanixmachine",
+                  operation="vm_create",
+                  outcome="terminal"
+                }[15m]
+              ) > 0
+            )
+            or
+            (
+              (
+                capx_infra_operation_errors_total{
+                  resource="nutanixmachine",
+                  operation="vm_create",
+                  outcome="terminal"
+                } > 0
+                unless
+                capx_infra_operation_errors_total{
+                  resource="nutanixmachine",
+                  operation="vm_create",
+                  outcome="terminal"
+                } offset 15m
+              )
+              and on (job, instance)
+              (
+                (up offset 15m == 1)
+                or
+                (time() - process_start_time_seconds < 1200)
+              )
+            )
+          labels:
+            severity: critical
+          annotations:
+            summary: CAPX stopped retrying Prism VM create
+            description: A CreateVm attempt failed and CAPX set FailureReason=CreateError. Either the Prism error is non-retryable (for example not enough cores or memory), which fails on the first attempt, or four retryable attempts failed. CAPX will not retry automatically. Fix the Prism Central issue, then remediate or recreate the Machine. Labels do not contain machine names or task UUIDs.
+
+        - alert: CAPXInfraVMCreateSlow
+          expr: |
+            histogram_quantile(
+              0.95,
+              sum by (le, result) (
+                rate(capx_infra_vm_create_duration_seconds_bucket{result="success"}[15m])
+              )
+            ) > 300
+            and on (result)
+            sum by (result) (
+              increase(capx_infra_vm_create_duration_seconds_count{result="success"}[15m])
+            ) >= 10
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: VM create attempts are slow
+            description: Successful per-attempt VM creation p95 is above 300 seconds. The 30-minute retry backoff is not included.
+
+        - alert: CAPXInfraPrismTaskSlow
+          expr: |
+            histogram_quantile(
+              0.95,
+              sum by (le, operation) (
+                rate(capx_infra_prism_task_duration_seconds_bucket[15m])
+              )
+            ) > 120
+            and on (operation)
+            sum by (operation) (
+              increase(capx_infra_prism_task_duration_seconds_count[15m])
+            ) >= 10
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Prism tasks are slow
+            description: Terminal Prism task p95 is above 120 seconds for one operation.
+
+        - alert: CAPXInfraVMCreateStuck
+          expr: capx_infra_machines_create_stuck > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: A machine is stuck in infrastructure provisioning
+            description: The machine passed bootstrap, is not Ready, has no FailureReason, and capx.nutanix.com/vm-create-started-at is older than 8 minutes. Time spent waiting for cluster infrastructure or bootstrap data is not counted. A machine in the 30-minute sticky CreateVm backoff after a failed Prism task is included—check CAPXInfraVMCreateRetrying and Prism Central. The 8-minute threshold is below a typical MHC nodeStartupTimeout of 10 minutes so this alert can fire before MHC deletes the Machine.
+
+        # Level alert: terminal/exhausted rules are edge-triggered (increase / first
+        # sample in 15m) and go inactive after that window even while machines still
+        # have FailureReason. This stays firing for the ongoing failed population.
+        - alert: CAPXInfraMachinesFailed
+          expr: sum by (failure_reason) (capx_infra_machines_failed) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: NutanixMachines have status.failureReason set
+            description: One or more NutanixMachines are failed (not deleting). CAPXInfraOperationTerminal and CAPXInfraVMCreateExhausted only fire around the moment FailureReason is set; this alert covers machines that remain failed afterward. Inspect NutanixMachine status and the controller log. Labels do not contain machine names.

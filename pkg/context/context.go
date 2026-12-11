@@ -93,6 +93,16 @@ type MachineContext struct {
 
 	// Datastore is used to pass data among functions in the same reconciling cycle.
 	Datastore map[string]*string
+
+	// PendingInfraFailure is the FailureReason transition chosen in this reconcile.
+	// The terminal metric is recorded only after the status patch that persists it succeeds.
+	PendingInfraFailure *PendingInfraFailure
+}
+
+// PendingInfraFailure is one new terminal infrastructure failure awaiting a successful status patch.
+type PendingInfraFailure struct {
+	Operation string
+	Err       error
 }
 
 // VHADomainContext is a context used with a NutanixVirtualHADomain reconciler
