@@ -3399,16 +3399,22 @@ func (r *NutanixMachineReconciler) buildDeployNicsFromProfile(
 		log.Info("vmProfile has no NICs defined; cannot map vmProfileNicExtId")
 		return nil, nil
 	}
-	if len(subnetUUIDs) > len(vmProfile.VmConfiguration.Nics) {
-		log.Info(fmt.Sprintf("vmProfile has %d NICs but %d subnets provided; cannot map vmProfileNicExtId", len(vmProfile.VmConfiguration.Nics), len(subnetUUIDs)))
-		err := fmt.Errorf("vmProfile has %d NICs but %d subnets provided; cannot map vmProfileNicExtId", len(vmProfile.VmConfiguration.Nics), len(subnetUUIDs))
+	profileNics := vmProfile.VmConfiguration.Nics
+	if len(subnetUUIDs) > len(profileNics) {
+		log.Info(fmt.Sprintf("vmProfile has %d NICs but %d subnets provided; cannot map vmProfileNicExtId", len(profileNics), len(subnetUUIDs)))
+		err := fmt.Errorf("vmProfile has %d NICs but %d subnets provided; cannot map vmProfileNicExtId", len(profileNics), len(subnetUUIDs))
 		rctx.SetFailureStatus(createErrorFailureReason, err)
 		return nil, err
 	}
 
-	nics := make([]vmmconfig.VmProfileDeployVmNic, len(subnetUUIDs))
-	for idx, subnetUUID := range subnetUUIDs {
-		profileNic := vmProfile.VmConfiguration.Nics[idx]
+	subnetByProfileNic := assignSubnetsToProfileNics(profileNics, subnetUUIDs)
+
+	nics := make([]vmmconfig.VmProfileDeployVmNic, 0, len(profileNics))
+	for idx, profileNic := range profileNics {
+		subnetUUID, hasSubnet := subnetByProfileNic[idx]
+		if !hasSubnet && profileNicRequiresSubnet(profileNic) {
+			continue
+		}
 		if profileNic.ExtId == nil || *profileNic.ExtId == "" {
 			err := fmt.Errorf("vmProfile NIC extId missing for nic index %d", idx)
 			rctx.SetFailureStatus(createErrorFailureReason, err)
@@ -3416,17 +3422,48 @@ func (r *NutanixMachineReconciler) buildDeployNicsFromProfile(
 		}
 
 		vmNic := vmmconfig.NewVmProfileDeployVmNic()
-		subnetRef := vmmconfig.NewSubnetReference()
-		subnetRef.ExtId = &subnetUUID
-		vmNic.Subnet = subnetRef
-		// Carry the NIC extId from the profile so AHV accepts the deploy payload
+		if hasSubnet {
+			subnetRef := vmmconfig.NewSubnetReference()
+			subnetRef.ExtId = ptr.To(subnetUUID)
+			vmNic.Subnet = subnetRef
+		}
+
 		vmNic.VmProfileNicExtId = profileNic.ExtId
 
-		nics[idx] = *vmNic
+		nics = append(nics, *vmNic)
 	}
 
 	r.logProfileNicMapping(log, vmProfile, nics)
 	return nics, nil
+}
+
+// profileNicRequiresSubnet reports whether a VM profile NIC can only be deployed when
+// given a subnet. DP-offload NICs are backed by a NIC profile and can be deployed
+// without one; every other NIC is treated as a regular virtual ethernet NIC.
+func profileNicRequiresSubnet(nic vmmconfig.VmProfileNic) bool {
+	_, isDpOffload := nic.GetBackingInfo().(vmmconfig.VmProfileDpOffloadNicBackingInfo)
+	return !isDpOffload
+}
+
+// assignSubnetsToProfileNics maps the machine subnets, in order, onto VM profile NIC
+// indexes. Subnets go to the NICs that require one first, so the machine's subnets
+// land on regular NICs regardless of where DP-offload NICs sit in the profile. Any
+// remaining subnets then go to the NICs that do not require one.
+func assignSubnetsToProfileNics(profileNics []vmmconfig.VmProfileNic, subnetUUIDs []string) map[int]string {
+	assigned := make(map[int]string, len(subnetUUIDs))
+	next := 0
+	for _, requiresSubnet := range []bool{true, false} {
+		for idx, nic := range profileNics {
+			if next == len(subnetUUIDs) {
+				return assigned
+			}
+			if profileNicRequiresSubnet(nic) == requiresSubnet {
+				assigned[idx] = subnetUUIDs[next]
+				next++
+			}
+		}
+	}
+	return assigned
 }
 
 func (r *NutanixMachineReconciler) logProfileNicMapping(
