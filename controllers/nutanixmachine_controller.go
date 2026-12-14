@@ -2637,7 +2637,7 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 
 	// Check if VMProfile is set
 	if rctx.NutanixMachine.Spec.VMProfile != nil {
-		return r.deployVMFromProfile(rctx, vmName, peUUID, subnetUUIDs, effectiveProject)
+		return r.deployVMFromProfile(rctx, vmName, peUUID, subnetUUIDs, effectiveProject, requestID)
 	}
 
 	// Traditional VM creation path (without VMProfile)
@@ -3189,7 +3189,7 @@ func vmCreateFailure(rctx *nctx.MachineContext, vmName string, err error) error 
 }
 
 // deployVMFromProfile deploys a VM from a VM profile
-func (r *NutanixMachineReconciler) deployVMFromProfile(rctx *nctx.MachineContext, vmName string, peUUID string, subnetUUIDs []string, effectiveProject *nctx.ProjectInfo) (*vmmconfig.Vm, error) {
+func (r *NutanixMachineReconciler) deployVMFromProfile(rctx *nctx.MachineContext, vmName string, peUUID string, subnetUUIDs []string, effectiveProject *nctx.ProjectInfo, requestID string) (*vmmconfig.Vm, error) {
 	ctx := rctx.Context
 	log := ctrl.LoggerFrom(ctx)
 	convergedClient := rctx.ConvergedClient
@@ -3210,9 +3210,11 @@ func (r *NutanixMachineReconciler) deployVMFromProfile(rctx *nctx.MachineContext
 		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
 		return nil, err
 	}
-	// Deploy VM from profile using DeployVmWithVmProfile
+	// Deploy VM from profile using DeployVmWithVmProfile. Pass the same
+	// vm-creation request-id used for traditional CreateVm so retries replay
+	// the original deploy instead of creating a duplicate VM.
 	log.Info(fmt.Sprintf("Deploying VM with name %s from profile %s for cluster %s: %s", vmName, vmProfileUUID, rctx.NutanixCluster.Name, deployParamsJSON))
-	vmOp, err := convergedClient.VMProfiles.DeployVmWithVmProfile(ctx, vmProfileUUID, deployParams)
+	vmOp, err := convergedClient.VMProfiles.DeployVmWithVmProfile(v4Converged.WithRequestID(ctx, requestID), vmProfileUUID, deployParams)
 	if err != nil {
 		errorMsg := fmt.Errorf("failed to deploy VM %s from profile %s. error: %w", vmName, vmProfileUUID, err)
 		if !isRetryableAPIError(err) {
