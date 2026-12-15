@@ -209,9 +209,10 @@ func TestStaleReconcileAfterPreSubmitTerminalDoesNotRecountSteps(t *testing.T) {
 	}))
 }
 
-// If the FailureReason patch fails, nothing is committed and the next pass is a
-// real new attempt: its steps count.
-func TestPreSubmitTerminalWithFailedPatchStillCountsNextAttempt(t *testing.T) {
+// If the FailureReason patch fails, the terminal sample is not committed, but
+// the spec-build step already recorded for this attempt is not a new sample.
+// A new attempt is a higher vm-create-failure-count.
+func TestPreSubmitTerminalWithFailedPatchDoesNotRecountTheStep(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	capxmetrics.SwapForTest(t, reg)
 	machine := staleTestMachine("m-patch-failed")
@@ -223,8 +224,11 @@ func TestPreSubmitTerminalWithFailedPatchStillCountsNextAttempt(t *testing.T) {
 	// no commitPendingInfraFailure: the status patch failed
 
 	recordCreateStepSuccess(&nctx.MachineContext{NutanixMachine: retry}, capxmetrics.OpPCVersion)
-	require.Equal(t, 2.0, metricValue(t, reg, "capx_infra_operations_total", map[string]string{
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operations_total", map[string]string{
 		"operation": capxmetrics.OpPCVersion, "result": capxmetrics.ResultSuccess,
+	}))
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"operation": capxmetrics.OpImage, "outcome": capxmetrics.OutcomeTerminal,
 	}))
 }
 
@@ -320,6 +324,65 @@ func TestStaleDeleteTaskRepollCountsOneFailure(t *testing.T) {
 	}))
 	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operations_total", map[string]string{
 		"operation": capxmetrics.OpVMDelete, "result": capxmetrics.ResultError,
+	}))
+}
+
+// A task UUID Prism no longer has is a lookup fallback, not a retryable failure.
+// A Get error that keeps the annotation still is.
+func TestMissingPolledTaskIsNotAnOperationError(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, reg)
+	ctrl := gomock.NewController(t)
+	const taskUUID = "gone-task"
+
+	mockConvergedClient := NewMockConvergedClient(ctrl)
+	mockConvergedClient.MockTasks.EXPECT().Get(gomock.Any(), taskUUID).Return(nil, converged.ErrNotFound).Times(2)
+
+	createMachine := staleTestMachine("m-create-404")
+	createMachine.Annotations = map[string]string{VMCreationTaskIDAnnotation: taskUUID}
+	_, err := (&NutanixMachineReconciler{}).pollPendingVMCreation(&nctx.MachineContext{
+		Context:         context.Background(),
+		Machine:         &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: createMachine.Name}},
+		NutanixMachine:  createMachine,
+		ConvergedClient: mockConvergedClient.Client,
+	}, taskUUID)
+	require.Error(t, err)
+	require.True(t, isVMCreationTaskNotFound(err))
+	require.NotContains(t, createMachine.Annotations, VMCreationTaskIDAnnotation)
+
+	deleteMachine := staleTestMachine("m-delete-404")
+	deleteMachine.Annotations = map[string]string{VMDeletionTaskIDAnnotation: taskUUID}
+	_, fallThrough, _, err := (&NutanixMachineReconciler{}).pollPendingVMDeletion(&nctx.MachineContext{
+		Context:         context.Background(),
+		Machine:         &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: deleteMachine.Name}},
+		NutanixMachine:  deleteMachine,
+		ConvergedClient: mockConvergedClient.Client,
+	}, taskUUID)
+	require.NoError(t, err)
+	require.True(t, fallThrough)
+	require.NotContains(t, deleteMachine.Annotations, VMDeletionTaskIDAnnotation)
+
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"operation": capxmetrics.OpVMCreate,
+	}))
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"operation": capxmetrics.OpVMDelete,
+	}))
+
+	const kept = "kept-task"
+	mockConvergedClient.MockTasks.EXPECT().Get(gomock.Any(), kept).Return(nil, fmt.Errorf("connection reset"))
+	keptMachine := staleTestMachine("m-delete-transport")
+	keptMachine.Annotations = map[string]string{VMDeletionTaskIDAnnotation: kept}
+	_, fallThrough, _, err = (&NutanixMachineReconciler{}).pollPendingVMDeletion(&nctx.MachineContext{
+		Context:         context.Background(),
+		NutanixMachine:  keptMachine,
+		ConvergedClient: mockConvergedClient.Client,
+	}, kept)
+	require.NoError(t, err)
+	require.False(t, fallThrough)
+	require.Equal(t, kept, keptMachine.Annotations[VMDeletionTaskIDAnnotation])
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operation_errors_total", map[string]string{
+		"operation": capxmetrics.OpVMDelete, "outcome": capxmetrics.OutcomeRetryable,
 	}))
 }
 

@@ -110,7 +110,11 @@ A machine whose provision success was recorded has `capx.nutanix.com/provision-r
 | Attempt that sets `FailureReason` | `outcome=terminal` once, after the status patch succeeds. A failed status patch does not record it. Later reconciles do not add another terminal sample. |
 | Initial empty-NIC address wait | Not an operation error |
 | Delayed reconcile while create backoff is active | Not an operation error |
-| `Tasks.Get` 404 for a polled task UUID | Operation error; **no** prism duration; **no** `state=error` |
+| `Tasks.Get` 404 for a polled task UUID (annotation cleared, then VM lookup) | Not an operation error; **no** prism duration |
+| `Tasks.Get` error that keeps the task annotation | Operation error; **no** prism duration; **no** `state=error` |
+| Metro machine waiting for vHADomain Ready | Not an operation error (`category` is not incremented on each requeue) |
+| Spec-build step repeated in the same create attempt | One `operations_total` success for that operation. The attempt is `vm-create-failure-count` |
+| Power-on task failure | `state` comes from `Operation.Status`. An error string that contains `was canceled` does not by itself set `state=canceled` |
 | Kubernetes patch 409 | `class=k8s_api`, `http_status=none` |
 | HTTP 200 + Prism task FAILED | `class=task_failed`, `http_status=none` |
 | `existing_vm` | Only when FindVM hits a VM with empty `status.vmUUID` and empty `vm-creation-task-id` |

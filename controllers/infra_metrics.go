@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nutanix-cloud-native/prism-go-client/converged"
 	prismModels "github.com/nutanix/ntnx-api-golang-clients/prism-go-client/v4/models/prism/v4/config"
 
 	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
@@ -34,7 +35,8 @@ var errAddressesPending = errors.New("vm addresses not available yet")
 
 // noteInfraAttempt records one logical infrastructure attempt.
 // terminal must be true only when the caller is about to set FailureReason.
-// In-progress polls, create-retry backoff, and the initial address wait are ignored.
+// In-progress polls, create-retry backoff, the initial address wait, and the
+// metro vHADomain Ready wait are ignored.
 func noteInfraAttempt(rctx *nctx.MachineContext, operation string, err error, terminal bool) {
 	if rctx == nil || rctx.NutanixMachine == nil || err == nil || isIgnoredInfraRequeue(err) {
 		return
@@ -83,7 +85,9 @@ func commitPendingInfraFailure(rctx *nctx.MachineContext) {
 }
 
 func isIgnoredInfraRequeue(err error) bool {
-	if isVMCreationInProgress(err) || errors.Is(err, errAddressesPending) {
+	if isVMCreationInProgress(err) ||
+		errors.Is(err, errAddressesPending) ||
+		errors.Is(err, errVHADomainNotReady) {
 		return true
 	}
 	var delayed *delayedReconcileError
@@ -202,11 +206,16 @@ func recordInfraSuccess(operation string) {
 	capxmetrics.Default().RecordSuccess(capxmetrics.ResourceNutanixMachine, operation)
 }
 
-// recordCreateStepSuccess counts one completed spec-build step.
+// recordCreateStepSuccess counts one completed spec-build step for the current
+// create attempt. The attempt is capx.nutanix.com/vm-create-failure-count.
+// A later reconcile that repeats the step before CreateVm is submitted, and a
+// second image lookup in the same pass (system disk and bootstrap image), are
+// the same step.
+//
 // Steps that run again while a create task is in flight, or after the VM
-// already exists, are not new logical attempts. The ledger check covers a
-// reconcile that reads the machine from a stale cache, before the task
-// annotation this process wrote is visible.
+// already exists, are not new logical attempts. The create-submitted check
+// covers a reconcile that reads the machine from a stale cache, before the
+// task annotation this process wrote is visible.
 //
 // A terminal failure before CreateVm is submitted (image, GPU, subnet, project,
 // disk) leaves no task annotation or create-submitted key. A stale reconcile that
@@ -228,7 +237,34 @@ func recordCreateStepSuccess(rctx *nctx.MachineContext, operation string) {
 	if capxmetrics.DefaultLedger().Seen(terminalKey(rctx.NutanixMachine)) {
 		return
 	}
+	if !capxmetrics.DefaultLedger().First(createStepKey(rctx.NutanixMachine, operation)) {
+		return
+	}
 	recordInfraSuccess(operation)
+}
+
+// createStepKey names one spec-build operation of the current create attempt.
+func createStepKey(machine *infrav1.NutanixMachine, operation string) string {
+	return "create-step/" + capxmetrics.ObjectKey(machine) + "/" + strconv.Itoa(vmCreateFailureCount(machine)) + "/" + operation
+}
+
+// observePowerOnTaskFailure records a synchronous power-on Wait that returned a
+// confirmed Prism task failure. Duration is wall clock: Wait does not return
+// the task. Canceled versus failed comes from Operation.Status, which Wait sets
+// from the Prism task status. The error text is not a status. TaskFailedError
+// always says "failed:", and a child message can contain "was canceled".
+// A context cancel ("task wait canceled") is not a task result, even when the
+// last polled status was CANCELED: Wait does not return on that status, so the
+// wall clock would be the reconcile timeout.
+func observePowerOnTaskFailure(status converged.TaskStatus, waited time.Duration, err error) {
+	if !isPrismTaskFailed(err) {
+		return
+	}
+	state := capxmetrics.StateFailed
+	if status == converged.TaskStatusCanceled {
+		state = capxmetrics.StateCanceled
+	}
+	capxmetrics.Default().ObservePrismTask(capxmetrics.ResourceNutanixMachine, capxmetrics.OpPowerOn, state, waited, true)
 }
 
 // prismTaskSample carries a terminal Prism task until CAPX settles it.

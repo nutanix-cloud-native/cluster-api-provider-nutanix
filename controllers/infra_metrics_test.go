@@ -54,6 +54,7 @@ func TestNoteInfraAttemptSkipsLifecycleRequeues(t *testing.T) {
 	noteInfraAttempt(rctx, capxmetrics.OpVMCreate, errVMCreationInProgress, false)
 	noteInfraAttempt(rctx, capxmetrics.OpVMCreate, &delayedReconcileError{after: time.Minute, err: errors.New("backoff")}, false)
 	noteInfraAttempt(rctx, capxmetrics.OpAddressAssign, fmt.Errorf("waiting: %w", errAddressesPending), false)
+	noteInfraAttempt(rctx, capxmetrics.OpCategory, fmt.Errorf("the vHADomain metro is not ready: %w", errVHADomainNotReady), false)
 	noteInfraAttempt(rctx, capxmetrics.OpVMCreate, nil, true)
 
 	families, err := reg.Gather()
@@ -334,6 +335,69 @@ func TestCreateStepSuccessSkipsInFlightAndExistingVM(t *testing.T) {
 
 	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operations_total", map[string]string{
 		"operation": capxmetrics.OpPCVersion, "result": capxmetrics.ResultSuccess,
+	}))
+}
+
+func TestCreateStepSuccessOncePerAttempt(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, reg)
+	machine := &infrav1.NutanixMachine{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default",
+		Name:      "m-retry",
+		UID:       "m-retry-uid",
+	}}
+	rctx := &nctx.MachineContext{NutanixMachine: machine}
+
+	recordCreateStepSuccess(rctx, capxmetrics.OpPCVersion)
+	recordCreateStepSuccess(rctx, capxmetrics.OpImage)
+	// System disk and bootstrap image are two lookups of the same step.
+	recordCreateStepSuccess(rctx, capxmetrics.OpImage)
+	// A retryable error later in the attempt requeues. The next reconcile
+	// repeats the earlier steps. They are not new samples.
+	recordCreateStepSuccess(rctx, capxmetrics.OpPCVersion)
+
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operations_total", map[string]string{
+		"operation": capxmetrics.OpPCVersion, "result": capxmetrics.ResultSuccess,
+	}))
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_operations_total", map[string]string{
+		"operation": capxmetrics.OpImage, "result": capxmetrics.ResultSuccess,
+	}))
+
+	machine.Annotations = map[string]string{VMCreateFailureCountAnnotation: "1"}
+	recordCreateStepSuccess(rctx, capxmetrics.OpPCVersion)
+	require.Equal(t, 2.0, metricValue(t, reg, "capx_infra_operations_total", map[string]string{
+		"operation": capxmetrics.OpPCVersion, "result": capxmetrics.ResultSuccess,
+	}))
+}
+
+func TestPowerOnTaskStateUsesOperationStatusNotErrorText(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	capxmetrics.SwapForTest(t, reg)
+	// TaskFailedError.Error always contains "failed:". A child message can
+	// also contain "was canceled". That text is not the task status.
+	failed := fmt.Errorf("waiting: %w", &converged.TaskFailedError{
+		TaskUUID: "task-1",
+		Messages: []converged.PrismMessage{{Message: "child task was canceled"}},
+	})
+
+	observePowerOnTaskFailure(converged.TaskStatusFailed, time.Second, failed)
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_prism_task_results_total", map[string]string{
+		"operation": capxmetrics.OpPowerOn, "state": capxmetrics.StateFailed,
+	}))
+	require.Equal(t, 0.0, metricValue(t, reg, "capx_infra_prism_task_results_total", map[string]string{
+		"operation": capxmetrics.OpPowerOn, "state": capxmetrics.StateCanceled,
+	}))
+
+	observePowerOnTaskFailure(converged.TaskStatusCanceled, time.Second, failed)
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_prism_task_results_total", map[string]string{
+		"operation": capxmetrics.OpPowerOn, "state": capxmetrics.StateCanceled,
+	}))
+
+	// Wait does not return when the task is CANCELED. The reconcile context
+	// ends the poll. That wall clock is not a task duration.
+	observePowerOnTaskFailure(converged.TaskStatusCanceled, time.Minute, fmt.Errorf("task wait canceled: %w", context.Canceled))
+	require.Equal(t, 1.0, metricValue(t, reg, "capx_infra_prism_task_results_total", map[string]string{
+		"operation": capxmetrics.OpPowerOn, "state": capxmetrics.StateCanceled,
 	}))
 }
 

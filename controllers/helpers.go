@@ -1440,6 +1440,11 @@ func getOwnedVHADomains(ctx context.Context, ctlclient client.Client, ncl *infra
 	return vHADomains, nil
 }
 
+// errVHADomainNotReady is the wait until a metro NutanixVirtualHADomain is Ready.
+// The first control-plane machine requeues here for the whole vHA bring-up.
+// That wait is not a category API failure. Other errors from getVHADomainCategory are.
+var errVHADomainNotReady = errors.New("vHADomain is not ready")
+
 // getVHADomainCategory returns the NutanixVirtualHADomain category that should be applied to a
 // Metro/MetroSite machine's VM so that it is placed on the preferred failure domain's Prism Element.
 func getVHADomainCategory(mctx *nctx.MachineContext, ctlclient client.Client) (*infrav1.NutanixCategoryIdentifier, error) {
@@ -1479,7 +1484,7 @@ func getVHADomainCategory(mctx *nctx.MachineContext, ctlclient client.Client) (*
 			continue
 		}
 		if !vhaDomain.Status.Ready {
-			return nil, fmt.Errorf("the vHADomain %s is not ready", vhaDomain.Name)
+			return nil, fmt.Errorf("the vHADomain %s is not ready: %w", vhaDomain.Name, errVHADomainNotReady)
 		}
 
 		// Find the category-recovery-plan mapping for the preferred failure domain. Only the

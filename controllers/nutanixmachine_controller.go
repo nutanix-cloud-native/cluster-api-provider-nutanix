@@ -637,8 +637,10 @@ func (r *NutanixMachineReconciler) pollPendingVMDeletion(rctx *nctx.MachineConte
 	task, err := rctx.ConvergedClient.Tasks.Get(ctx, taskUUID)
 	if err != nil {
 		if converged.IsNotFound(err) {
+			// Prism dropped the task. Lookup is the recovery, not a failed delete.
+			// Recording not_found here shares one series across machines and trips
+			// CAPXInfraOperationRetrying on a normal fallback.
 			log.Info(fmt.Sprintf("VM deletion task %s for VM %s was not found; falling back to VM lookup", taskUUID, vmName))
-			noteInfraAttempt(rctx, capxmetrics.OpVMDelete, err, false)
 			clearVMDeletionTaskID(rctx.NutanixMachine)
 			return reconcile.Result{}, true, false, nil
 		}
@@ -3195,8 +3197,9 @@ func (r *NutanixMachineReconciler) pollPendingVMCreation(rctx *nctx.MachineConte
 	task, err := rctx.ConvergedClient.Tasks.Get(ctx, taskUUID)
 	if err != nil {
 		if converged.IsNotFound(err) {
+			// Same as delete: a missing task UUID falls through to VM lookup.
+			// It is not a retryable vm_create failure.
 			log.Info(fmt.Sprintf("VM creation task %s for VM %s was not found; falling back to VM lookup and create", taskUUID, vmName))
-			noteInfraAttempt(rctx, capxmetrics.OpVMCreate, err, false)
 			clearVMCreationTaskID(rctx.NutanixMachine)
 			return nil, errVMCreationTaskNotFound
 		}
@@ -3749,16 +3752,13 @@ func (r *NutanixMachineReconciler) powerOnVM(rctx *nctx.MachineContext, vmUUID, 
 		return nil, r.powerOnFailure(rctx, fmt.Errorf("error occured while powering on VM %s: %w", vmName, err), err)
 	}
 	// The power-on wait does not return the task struct, so the duration is wall clock.
+	// Canceled versus failed is Operation.Status, not the error text.
 	waitStarted := time.Now()
 	_, err = waitForConvergedOperation(ctx, convergedClient, powerOnTask)
 	waited := time.Since(waitStarted)
 	if err != nil {
-		if isPrismTaskFailed(err) {
-			state := capxmetrics.StateFailed
-			if strings.Contains(err.Error(), "was canceled") {
-				state = capxmetrics.StateCanceled
-			}
-			capxmetrics.Default().ObservePrismTask(capxmetrics.ResourceNutanixMachine, capxmetrics.OpPowerOn, state, waited, true)
+		if powerOnTask != nil {
+			observePowerOnTaskFailure(powerOnTask.Status(), waited, err)
 		}
 		return nil, r.powerOnFailure(rctx, fmt.Errorf("error occured while waiting for VM %s to power on: %w", vmName, err), err)
 	}
