@@ -30,6 +30,7 @@ import (
 	prismModels "github.com/nutanix/ntnx-api-golang-clients/prism-go-client/v4/models/prism/v4/config"
 	vmmconfig "github.com/nutanix/ntnx-api-golang-clients/vmm-go-client/v4/models/vmm/v4/ahv/config"
 	volumesconfig "github.com/nutanix/ntnx-api-golang-clients/volumes-go-client/v4/models/volumes/v4/config"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	v1 "k8s.io/client-go/informers/core/v1"
@@ -1367,11 +1368,21 @@ func isNutanixMetroSiteFailureDomain(fdName string) bool {
 	return strings.HasPrefix(fdName, metroSiteFailureDomainPrefix)
 }
 
+// referentFetchError keeps a transient apiserver error retryable. A missing
+// object is a bad reference: a plain wrap is ClassUnknown, and isRetryableAPIError
+// would then requeue forever without FailureReason.
+func referentFetchError(message string, err error) error {
+	if apierrors.IsNotFound(err) {
+		return services.NewTerminalError(fmt.Sprintf("%s: %s", message, err.Error()))
+	}
+	return fmt.Errorf("%s: %w", message, err)
+}
+
 func getNutanixFailureDomainObject(ctx context.Context, ctlclient client.Client, objectName, namespace string) (*infrav1.NutanixFailureDomain, error) {
 	fdObj := &infrav1.NutanixFailureDomain{}
 	objKey := client.ObjectKey{Name: objectName, Namespace: namespace}
 	if err := ctlclient.Get(ctx, objKey, fdObj); err != nil {
-		return nil, fmt.Errorf("failed to fetch NutanixFailureDomain object by name %q: %w", objectName, err)
+		return nil, referentFetchError(fmt.Sprintf("failed to fetch NutanixFailureDomain object by name %q", objectName), err)
 	}
 	return fdObj, nil
 }
@@ -1380,7 +1391,7 @@ func getNutanixMetroObject(ctx context.Context, ctlclient client.Client, objectN
 	metroObj := &infrav1.NutanixMetro{}
 	objKey := client.ObjectKey{Name: objectName, Namespace: namespace}
 	if err := ctlclient.Get(ctx, objKey, metroObj); err != nil {
-		return nil, fmt.Errorf("failed to fetch NutanixMetro object by name %q: %w", objectName, err)
+		return nil, referentFetchError(fmt.Sprintf("failed to fetch NutanixMetro object by name %q", objectName), err)
 	}
 	return metroObj, nil
 }
@@ -1389,7 +1400,7 @@ func getNutanixMetroSiteObject(ctx context.Context, ctlclient client.Client, obj
 	metroSiteObj := &infrav1.NutanixMetroSite{}
 	objKey := client.ObjectKey{Name: objectName, Namespace: namespace}
 	if err := ctlclient.Get(ctx, objKey, metroSiteObj); err != nil {
-		return nil, fmt.Errorf("failed to fetch NutanixMetroSite object by name %q: %w", objectName, err)
+		return nil, referentFetchError(fmt.Sprintf("failed to fetch NutanixMetroSite object by name %q", objectName), err)
 	}
 	return metroSiteObj, nil
 }

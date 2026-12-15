@@ -1317,7 +1317,7 @@ func (r *NutanixMachineReconciler) getFailureDomainSpec(rctx *nctx.MachineContex
 	fdObj := &infrav1.NutanixFailureDomain{}
 	fdKey := client.ObjectKey{Name: fdName, Namespace: rctx.NutanixMachine.Namespace}
 	if err := r.Get(rctx.Context, fdKey, fdObj); err != nil {
-		return nil, fmt.Errorf("failed to fetch the referent failure domain object %q: %w", fdName, err)
+		return nil, referentFetchError(fmt.Sprintf("failed to fetch the referent failure domain object %q", fdName), err)
 	}
 	return &fdObj.Spec, nil
 }
@@ -1360,7 +1360,7 @@ func (r *NutanixMachineReconciler) getMetroFailureDomainSpec(rctx *nctx.MachineC
 
 	fdCount := len(metroObj.Spec.FailureDomains)
 	if fdCount == 0 {
-		return nil, fmt.Errorf("the NutanixMetro %s has no failureDomains", metroName)
+		return nil, services.NewTerminalError(fmt.Sprintf("the NutanixMetro %s has no failureDomains", metroName))
 	}
 
 	fdObjs := make([]*infrav1.NutanixFailureDomain, fdCount)
@@ -3584,13 +3584,9 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 
 	deployDisks, err := getVmProfileDeployDisks(rctx, effectiveProject)
 	if err != nil {
-		errorMsg := fmt.Errorf("failed to get the disk list to create the VM %s: %w", vmName, err)
-		if !isRetryableAPIError(err) {
-			setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
-		} else {
-			noteInfraAttempt(rctx, capxmetrics.OpVMProfile, errorMsg, false)
-		}
-		return nil, err
+		// Image lookup already recorded this failure. Recording it again as
+		// vm_profile would count one disk error as two operation samples.
+		return nil, fmt.Errorf("failed to get the disk list to create the VM %s: %w", vmName, err)
 	}
 	deployParams.Disks = deployDisks
 
@@ -3906,7 +3902,9 @@ func getVmProfileDeployDisks(rctx *nctx.MachineContext, effectiveProject *nctx.P
 			rctx.PCVersion,
 		)
 	} else {
-		return nil, fmt.Errorf("image must be specified for VM profile deploy")
+		err := services.NewTerminalError("image must be specified for VM profile deploy")
+		setInfraFailure(rctx, capxmetrics.OpImage, createErrorFailureReason, err)
+		return nil, err
 	}
 	if err != nil {
 		errorMsg := fmt.Errorf("failed to get system disk image %q: %w", rctx.NutanixMachine.Spec.Image, err)
@@ -3934,6 +3932,7 @@ func getVmProfileDeployDisks(rctx *nctx.MachineContext, effectiveProject *nctx.P
 	imgRef := *vmmconfig.NewVmProfileDeployVmDiskImageDataSourceReference()
 	imgRef.ImageExtId = nodeOSImage.ExtId
 	if err := ds.SetReference(imgRef); err != nil {
+		setInfraFailure(rctx, capxmetrics.OpImage, createErrorFailureReason, err)
 		return nil, err
 	}
 	// Clear discriminator fields to avoid schema validation errors
@@ -3942,6 +3941,7 @@ func getVmProfileDeployDisks(rctx *nctx.MachineContext, effectiveProject *nctx.P
 
 	deployDisk := vmmconfig.NewVmProfileDeployVmDisk()
 	if err := deployDisk.SetBackingInfo(backing); err != nil {
+		setInfraFailure(rctx, capxmetrics.OpImage, createErrorFailureReason, err)
 		return nil, err
 	}
 	deployDisk.BackingInfoItemDiscriminator_ = nil
