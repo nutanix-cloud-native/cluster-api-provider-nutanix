@@ -42,9 +42,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
+	mocknutanixv3 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/mocks/nutanix"
 	nctx "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/context"
 	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/services"
 	"github.com/nutanix-cloud-native/prism-go-client/converged"
+	prismclientv3 "github.com/nutanix-cloud-native/prism-go-client/v3"
+	v3models "github.com/nutanix-cloud-native/prism-go-client/v3/models"
 )
 
 const (
@@ -803,5 +806,276 @@ func TestGetOrCreateVHADomainProtectionPolicy(t *testing.T) {
 		persisted := &infrav1.NutanixVirtualHADomain{}
 		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(vha), persisted))
 		assert.Equal(t, existingRequestID, persisted.Annotations[ProtectionPolicyCreationRequestIDAnnotation])
+	})
+
+	t.Run("Spec UUID Get non-NotFound error surfaces", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		vha.Spec.ProtectionPolicy = &infrav1.NutanixResourceIdentifier{
+			Type: infrav1.NutanixIdentifierUUID,
+			UUID: ptr.To(ppUUID),
+		}
+		mockClient := NewMockConvergedClient(ctrl)
+		mockClient.MockProtectionPolicies.EXPECT().Get(ctx, ppUUID).Return(
+			nil, errors.New("prism unavailable"))
+
+		r := &NutanixVirtualHADomainReconciler{}
+		rctx := &nctx.VHADomainContext{
+			Context:         ctx,
+			ConvergedClient: mockClient.Client,
+			VHADomain:       vha,
+		}
+
+		got, err := r.getOrCreateVHADomainProtectionPolicy(rctx, categories, peUUIDs)
+		require.Error(t, err)
+		assert.Nil(t, got)
+		assert.Contains(t, err.Error(), "failed to get protection policy")
+	})
+
+	t.Run("wrong PE count before Create", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		r := newFakeReconciler(t, vha)
+		mockClient := NewMockConvergedClient(ctrl)
+		mockClient.MockProtectionPolicies.EXPECT().List(ctx, gomock.Any()).Return([]dpModels.ProtectionPolicy{}, nil)
+
+		rctx := &nctx.VHADomainContext{
+			Context:         ctx,
+			ConvergedClient: mockClient.Client,
+			VHADomain:       vha,
+		}
+
+		got, err := r.getOrCreateVHADomainProtectionPolicy(rctx, categories, []string{peUUID0})
+		require.Error(t, err)
+		assert.Nil(t, got)
+		assert.Contains(t, err.Error(), "expected exactly 2 prism elements")
+	})
+
+	t.Run("Create success but missing ExtId", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		r := newFakeReconciler(t, vha)
+		mockClient := NewMockConvergedClient(ctrl)
+
+		mockClient.MockProtectionPolicies.EXPECT().List(ctx, gomock.Any()).Return([]dpModels.ProtectionPolicy{}, nil)
+		expectDomainManager(mockClient, ctx)
+		expectCategoryLookups(mockClient, ctx)
+		mockClient.MockProtectionPolicies.EXPECT().Create(ctxWithRequestID(), gomock.Any()).Return(
+			&dpModels.ProtectionPolicy{Name: ptr.To(ppName)}, nil)
+
+		rctx := &nctx.VHADomainContext{
+			Context:         ctx,
+			ConvergedClient: mockClient.Client,
+			VHADomain:       vha,
+		}
+
+		got, err := r.getOrCreateVHADomainProtectionPolicy(rctx, categories, peUUIDs)
+		require.Error(t, err)
+		assert.Nil(t, got)
+		assert.Contains(t, err.Error(), "response missing ExtId")
+	})
+
+	t.Run("Create fails and re-find also fails", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		r := newFakeReconciler(t, vha)
+		mockClient := NewMockConvergedClient(ctrl)
+
+		mockClient.MockProtectionPolicies.EXPECT().List(ctx, gomock.Any()).Return([]dpModels.ProtectionPolicy{}, nil)
+		expectDomainManager(mockClient, ctx)
+		expectCategoryLookups(mockClient, ctx)
+		mockClient.MockProtectionPolicies.EXPECT().Create(ctxWithRequestID(), gomock.Any()).Return(
+			nil, errors.New("create failed"))
+		mockClient.MockProtectionPolicies.EXPECT().List(ctx, gomock.Any()).Return(
+			nil, errors.New("list failed"))
+
+		rctx := &nctx.VHADomainContext{
+			Context:         ctx,
+			ConvergedClient: mockClient.Client,
+			VHADomain:       vha,
+		}
+
+		got, err := r.getOrCreateVHADomainProtectionPolicy(rctx, categories, peUUIDs)
+		require.Error(t, err)
+		assert.Nil(t, got)
+		assert.Contains(t, err.Error(), "re-find also failed")
+	})
+}
+
+func TestGetOrCreateVHADomainRecoveryPlan(t *testing.T) {
+	const (
+		rpUUID  = "rp-uuid-1"
+		peUUID0 = "pe-uuid-0"
+		peUUID1 = "pe-uuid-1"
+		taskID  = "task-uuid-1"
+		azURL   = "az://local"
+	)
+	peUUIDs := []string{peUUID0, peUUID1}
+	peNames := []string{"pe-0", "pe-1"}
+	subnetNames := [][]string{{"net-a"}, {"net-b"}}
+	rpName := vhaRecoveryPlanName("d1", "default", 0)
+
+	t.Run("adopts existing recovery plan by name", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		mockV3 := mocknutanixv3.NewMockService(ctrl)
+		mockV3.EXPECT().ListAllRecoveryPlans(ctx, "name=="+rpName).Return(&v3models.RecoveryPlanListIntentResponse{
+			Entities: []*v3models.RecoveryPlanIntentResource{{
+				Metadata: &v3models.RecoveryPlanMetadata{UUID: rpUUID},
+				Spec:     &v3models.RecoveryPlan{Name: ptr.To(rpName)},
+			}},
+		}, nil)
+
+		r := &NutanixVirtualHADomainReconciler{}
+		rctx := &nctx.VHADomainContext{
+			Context:       ctx,
+			NutanixClient: &prismclientv3.Client{V3: mockV3},
+			VHADomain:     vha,
+		}
+
+		got, err := r.getOrCreateVHADomainRecoveryPlan(rctx, "default", peUUIDs, peNames, subnetNames, 0, azURL)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, rpUUID, *got.UUID)
+	})
+
+	t.Run("creates recovery plan and waits for task", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		mockV3 := mocknutanixv3.NewMockService(ctrl)
+		mockV3.EXPECT().ListAllRecoveryPlans(ctx, "name=="+rpName).Return(&v3models.RecoveryPlanListIntentResponse{}, nil)
+		mockV3.EXPECT().CreateRecoveryPlan(ctx, gomock.Any()).Return(&v3models.RecoveryPlanIntentResponse{
+			Metadata: &v3models.RecoveryPlanMetadata{UUID: rpUUID},
+			Status: &v3models.RecoveryPlanDefStatus{
+				ExecutionContext: &v3models.ExecutionContext{TaskUUID: taskID},
+			},
+		}, nil)
+		mockV3.EXPECT().GetTask(gomock.Any(), taskID).Return(&prismclientv3.TasksResponse{
+			Status: ptr.To("SUCCEEDED"),
+		}, nil)
+
+		r := &NutanixVirtualHADomainReconciler{}
+		rctx := &nctx.VHADomainContext{
+			Context:       ctx,
+			NutanixClient: &prismclientv3.Client{V3: mockV3},
+			VHADomain:     vha,
+		}
+
+		got, err := r.getOrCreateVHADomainRecoveryPlan(rctx, "default", peUUIDs, peNames, subnetNames, 0, azURL)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, rpUUID, *got.UUID)
+	})
+
+	t.Run("rejects wrong PE count", func(t *testing.T) {
+		r := &NutanixVirtualHADomainReconciler{}
+		rctx := &nctx.VHADomainContext{
+			Context:   context.Background(),
+			VHADomain: vhaDomainObj("d1", vhaClusterName),
+		}
+		got, err := r.getOrCreateVHADomainRecoveryPlan(rctx, "default", []string{peUUID0}, peNames, subnetNames, 0, azURL)
+		require.Error(t, err)
+		assert.Nil(t, got)
+		assert.Contains(t, err.Error(), "expected exactly 2 prism elements")
+	})
+
+	t.Run("create error surfaces", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		mockV3 := mocknutanixv3.NewMockService(ctrl)
+		mockV3.EXPECT().ListAllRecoveryPlans(ctx, "name=="+rpName).Return(&v3models.RecoveryPlanListIntentResponse{}, nil)
+		mockV3.EXPECT().CreateRecoveryPlan(ctx, gomock.Any()).Return(nil, errors.New("create failed"))
+
+		r := &NutanixVirtualHADomainReconciler{}
+		rctx := &nctx.VHADomainContext{
+			Context:       ctx,
+			NutanixClient: &prismclientv3.Client{V3: mockV3},
+			VHADomain:     vha,
+		}
+
+		got, err := r.getOrCreateVHADomainRecoveryPlan(rctx, "default", peUUIDs, peNames, subnetNames, 0, azURL)
+		require.Error(t, err)
+		assert.Nil(t, got)
+		assert.Contains(t, err.Error(), "failed to create recovery plan")
+	})
+
+	t.Run("create response missing task UUID", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		mockV3 := mocknutanixv3.NewMockService(ctrl)
+		mockV3.EXPECT().ListAllRecoveryPlans(ctx, "name=="+rpName).Return(&v3models.RecoveryPlanListIntentResponse{}, nil)
+		mockV3.EXPECT().CreateRecoveryPlan(ctx, gomock.Any()).Return(&v3models.RecoveryPlanIntentResponse{
+			Metadata: &v3models.RecoveryPlanMetadata{UUID: rpUUID},
+			Status:   &v3models.RecoveryPlanDefStatus{},
+		}, nil)
+
+		r := &NutanixVirtualHADomainReconciler{}
+		rctx := &nctx.VHADomainContext{
+			Context:       ctx,
+			NutanixClient: &prismclientv3.Client{V3: mockV3},
+			VHADomain:     vha,
+		}
+
+		got, err := r.getOrCreateVHADomainRecoveryPlan(rctx, "default", peUUIDs, peNames, subnetNames, 0, azURL)
+		require.Error(t, err)
+		assert.Nil(t, got)
+		assert.Contains(t, err.Error(), "missing task UUID")
+	})
+}
+
+func TestProtectionPolicyIdentityHelpers_ErrorPaths(t *testing.T) {
+	t.Run("clear is a no-op when annotation absent", func(t *testing.T) {
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		rctx := &nctx.VHADomainContext{Context: ctx, VHADomain: vha}
+		require.NoError(t, clearProtectionPolicyCreationRequestID(nil, rctx))
+	})
+
+	t.Run("adopt clears sticky request-id after recording UUID", func(t *testing.T) {
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		vha.Annotations = map[string]string{
+			ProtectionPolicyCreationRequestIDAnnotation: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+		}
+		scheme := runtime.NewScheme()
+		require.NoError(t, infrav1.AddToScheme(scheme))
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vha.DeepCopy()).Build()
+		rctx := &nctx.VHADomainContext{Context: ctx, VHADomain: vha}
+
+		got, err := adoptProtectionPolicyIdentity(fakeClient, rctx, "pp-uuid")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "pp-uuid", *got.UUID)
+		assert.Empty(t, vha.Annotations[ProtectionPolicyCreationRequestIDAnnotation])
+
+		persisted := &infrav1.NutanixVirtualHADomain{}
+		require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(vha), persisted))
+		require.NotNil(t, persisted.Spec.ProtectionPolicy)
+		assert.Equal(t, "pp-uuid", *persisted.Spec.ProtectionPolicy.UUID)
+		assert.Empty(t, persisted.Annotations[ProtectionPolicyCreationRequestIDAnnotation])
 	})
 }
