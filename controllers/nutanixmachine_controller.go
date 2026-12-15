@@ -2721,7 +2721,11 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 
 	err = r.validateMachineConfig(rctx, effectiveProject, resourceGroup)
 	if err != nil {
-		setInfraFailure(rctx, capxmetrics.OpMachineConfig, createErrorFailureReason, err)
+		if !isRetryableAPIError(err) {
+			setInfraFailure(rctx, capxmetrics.OpMachineConfig, createErrorFailureReason, err)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpMachineConfig, err, false)
+		}
 		return nil, err
 	}
 	recordCreateStepSuccess(rctx, capxmetrics.OpMachineConfig)
@@ -2729,7 +2733,11 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 	peUUID, subnetUUIDs, err := r.GetSubnetAndPEUUIDs(rctx, effectiveProject, resourceGroup)
 	if err != nil {
 		log.Error(err, fmt.Sprintf("failed to get the config for VM %s.", vmName))
-		setInfraFailure(rctx, capxmetrics.OpSubnetPE, createErrorFailureReason, err)
+		if !isRetryableAPIError(err) {
+			setInfraFailure(rctx, capxmetrics.OpSubnetPE, createErrorFailureReason, err)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpSubnetPE, err, false)
+		}
 		return nil, err
 	}
 	recordCreateStepSuccess(rctx, capxmetrics.OpSubnetPE)
@@ -2856,6 +2864,8 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 		errorMsg := fmt.Errorf("failed to get the disk list to create the VM %s: %w", vmName, err)
 		if !isRetryableAPIError(err) {
 			setInfraFailure(rctx, capxmetrics.OpDisk, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpDisk, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
@@ -2937,6 +2947,8 @@ func (r *NutanixMachineReconciler) handleGPUListError(rctx *nctx.MachineContext,
 	}
 	if !isRetryableAPIError(err) {
 		setInfraFailure(rctx, capxmetrics.OpGPU, createErrorFailureReason, errorMsg)
+	} else {
+		noteInfraAttempt(rctx, capxmetrics.OpGPU, errorMsg, false)
 	}
 	return errorMsg
 }
@@ -3323,7 +3335,9 @@ func vmCreateFailure(rctx *nctx.MachineContext, vmName string, err error) error 
 		setInfraFailure(rctx, capxmetrics.OpVMCreate, createErrorFailureReason, wrapped)
 		return wrapped
 	default:
-		return wrapped // retriable / unknown: no failureReason
+		// retriable / unknown: leave failureReason unset, but record the attempt
+		noteInfraAttempt(rctx, capxmetrics.OpVMCreate, wrapped, false)
+		return wrapped
 	}
 }
 
@@ -3358,6 +3372,8 @@ func (r *NutanixMachineReconciler) deployVMFromProfile(rctx *nctx.MachineContext
 		errorMsg := fmt.Errorf("failed to deploy VM %s from profile %s. error: %w", vmName, vmProfileUUID, err)
 		if !isRetryableAPIError(err) {
 			setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpVMProfile, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
@@ -3368,6 +3384,8 @@ func (r *NutanixMachineReconciler) deployVMFromProfile(rctx *nctx.MachineContext
 		errorMsg := fmt.Errorf("failed to wait for VM %s deployment from profile %s. error: %w", vmName, vmProfileUUID, err)
 		if !isRetryableAPIError(err) {
 			setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpVMProfile, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
@@ -3509,6 +3527,8 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 		errorMsg := fmt.Errorf("error occurred while creating category spec for vm %s: %w", vmName, err)
 		if !isRetryableAPIError(err) {
 			setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpVMProfile, errorMsg, false)
 		}
 		if cerr := r.markClusterCategoryCreationFailed(rctx, errorMsg); cerr != nil {
 			ctrl.LoggerFrom(ctx).Error(cerr, "failed to mark ClusterCategoryCreatedCondition=False on NutanixCluster; continuing")
@@ -3530,6 +3550,8 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 		errorMsg := fmt.Errorf("error occurred while getting category identifiers for vm %s: %w", vmName, err)
 		if !isRetryableAPIError(err) {
 			setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpVMProfile, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
@@ -3544,6 +3566,8 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 		errorMsg := fmt.Errorf("error occurred while creating category spec for vm %s: %w", vmName, err)
 		if !isRetryableAPIError(err) {
 			setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpVMProfile, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
@@ -3559,6 +3583,8 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 		errorMsg := fmt.Errorf("failed to get the disk list to create the VM %s: %w", vmName, err)
 		if !isRetryableAPIError(err) {
 			setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpVMProfile, errorMsg, false)
 		}
 		return nil, err
 	}
