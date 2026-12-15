@@ -859,6 +859,8 @@ func TestNutanixMachineValidateDataDisks(t *testing.T) {
 			errCheck: func(g *WithT, err error) {
 				g.Expect(err).To(HaveOccurred())
 				g.Expect(err.Error()).To(ContainSubstring("index '10' is already in use"))
+				g.Expect(services.IsTerminalError(err)).To(BeTrue())
+				g.Expect(isRetryableAPIError(err)).To(BeFalse())
 			},
 		},
 	}

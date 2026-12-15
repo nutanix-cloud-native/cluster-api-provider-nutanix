@@ -2053,11 +2053,11 @@ func (r *NutanixMachineReconciler) validateMachineConfig(rctx *nctx.MachineConte
 	}
 
 	if len(rctx.NutanixMachine.Spec.Subnets) == 0 {
-		return fmt.Errorf("at least one subnet is needed to create the VM %s", rctx.NutanixMachine.Name)
+		return services.NewTerminalError(fmt.Sprintf("at least one subnet is needed to create the VM %s", rctx.NutanixMachine.Name))
 	}
 	if (rctx.NutanixMachine.Spec.Cluster.Name == nil || *rctx.NutanixMachine.Spec.Cluster.Name == "") &&
 		(rctx.NutanixMachine.Spec.Cluster.UUID == nil || *rctx.NutanixMachine.Spec.Cluster.UUID == "") {
-		return fmt.Errorf("cluster name or uuid are required to create the VM %s", rctx.NutanixMachine.Name)
+		return services.NewTerminalError(fmt.Sprintf("cluster name or uuid are required to create the VM %s", rctx.NutanixMachine.Name))
 	}
 
 	diskSize := rctx.NutanixMachine.Spec.SystemDiskSize
@@ -2065,7 +2065,7 @@ func (r *NutanixMachineReconciler) validateMachineConfig(rctx *nctx.MachineConte
 	if diskSize.Cmp(minMachineSystemDiskSize) < 0 {
 		diskSizeMib := services.GetMibValueOfQuantity(diskSize)
 		minMachineSystemDiskSizeMib := services.GetMibValueOfQuantity(minMachineSystemDiskSize)
-		return fmt.Errorf("minimum systemDiskSize is %vMib but given %vMib", minMachineSystemDiskSizeMib, diskSizeMib)
+		return services.NewTerminalError(fmt.Sprintf("minimum systemDiskSize is %vMib but given %vMib", minMachineSystemDiskSizeMib, diskSizeMib))
 	}
 
 	// Only validate CPU and memory if VMProfile is not set
@@ -2075,17 +2075,17 @@ func (r *NutanixMachineReconciler) validateMachineConfig(rctx *nctx.MachineConte
 		if memorySize.Cmp(minMachineMemorySize) < 0 {
 			memorySizeMib := services.GetMibValueOfQuantity(memorySize)
 			minMachineMemorySizeMib := services.GetMibValueOfQuantity(minMachineMemorySize)
-			return fmt.Errorf("minimum memorySize is %vMib but given %vMib", minMachineMemorySizeMib, memorySizeMib)
+			return services.NewTerminalError(fmt.Sprintf("minimum memorySize is %vMib but given %vMib", minMachineMemorySizeMib, memorySizeMib))
 		}
 
 		vcpusPerSocket := rctx.NutanixMachine.Spec.VCPUsPerSocket
 		if vcpusPerSocket < int32(minVCPUsPerSocket) {
-			return fmt.Errorf("minimum vcpus per socket is %v but given %v", minVCPUsPerSocket, vcpusPerSocket)
+			return services.NewTerminalError(fmt.Sprintf("minimum vcpus per socket is %v but given %v", minVCPUsPerSocket, vcpusPerSocket))
 		}
 
 		vcpuSockets := rctx.NutanixMachine.Spec.VCPUSockets
 		if vcpuSockets < int32(minVCPUSockets) {
-			return fmt.Errorf("minimum vcpu sockets is %v but given %v", minVCPUSockets, vcpuSockets)
+			return services.NewTerminalError(fmt.Sprintf("minimum vcpu sockets is %v but given %v", minVCPUSockets, vcpuSockets))
 		}
 	}
 
@@ -2138,7 +2138,9 @@ func (r *NutanixMachineReconciler) validateDataDisks(dataDisks []infrav1.Nutanix
 	}
 
 	if len(errors) > 0 {
-		return fmt.Errorf("data disks validation errors: %v", errors)
+		// Spec mistakes are deterministic. A plain fmt.Errorf is ClassUnknown, which
+		// isRetryableAPIError treats as retryable, so FailureMessage would never be set.
+		return services.NewTerminalError(fmt.Sprintf("data disks validation errors: %v", errors))
 	}
 
 	return nil
@@ -2721,6 +2723,8 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 
 	err = r.validateMachineConfig(rctx, effectiveProject, resourceGroup)
 	if err != nil {
+		// Failure-domain lookups can hit Prism and must stay retryable. Local spec
+		// errors are terminalError so they still set FailureMessage.
 		if !isRetryableAPIError(err) {
 			setInfraFailure(rctx, capxmetrics.OpMachineConfig, createErrorFailureReason, err)
 		} else {
