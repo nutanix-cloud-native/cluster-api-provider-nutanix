@@ -18,9 +18,12 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"testing"
 
+	"github.com/google/uuid"
 	clustermgmtconfig "github.com/nutanix/ntnx-api-golang-clients/clustermgmt-go-client/v4/models/clustermgmt/v4/config"
+	dpModels "github.com/nutanix/ntnx-api-golang-clients/datapolicies-go-client/v4/models/datapolicies/v4/config"
 	subnetModels "github.com/nutanix/ntnx-api-golang-clients/networking-go-client/v4/models/networking/v4/config"
 	prismModels "github.com/nutanix/ntnx-api-golang-clients/prism-go-client/v4/models/prism/v4/config"
 	. "github.com/onsi/gomega"
@@ -40,6 +43,8 @@ import (
 
 	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
 	nctx "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/context"
+	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/services"
+	"github.com/nutanix-cloud-native/prism-go-client/converged"
 )
 
 const (
@@ -384,7 +389,7 @@ func TestVHARecoveryPlanNetworkMappings_AllSubnetsInOnePlan(t *testing.T) {
 
 	t.Run("single subnet per PE keeps one mapping", func(t *testing.T) {
 		g := NewWithT(t)
-		mappings := vhaRecoveryPlanNetworkMappings(peUUIDs, peNames, [][]string{
+		mappings := services.VHARecoveryPlanNetworkMappings(peUUIDs, peNames, [][]string{
 			{"site-a-net"},
 			{"site-b-net"},
 		}, azURL)
@@ -396,7 +401,7 @@ func TestVHARecoveryPlanNetworkMappings_AllSubnetsInOnePlan(t *testing.T) {
 
 	t.Run("two subnets per PE stay in one plan as two mappings", func(t *testing.T) {
 		g := NewWithT(t)
-		mappings := vhaRecoveryPlanNetworkMappings(peUUIDs, peNames, [][]string{
+		mappings := services.VHARecoveryPlanNetworkMappings(peUUIDs, peNames, [][]string{
 			{"fd0-net0", "fd0-net1"},
 			{"fd1-net0", "fd1-net1"},
 		}, azURL)
@@ -412,7 +417,7 @@ func TestVHARecoveryPlanNetworkMappings_AllSubnetsInOnePlan(t *testing.T) {
 
 	t.Run("empty subnet lists still emit one mapping with empty names", func(t *testing.T) {
 		g := NewWithT(t)
-		mappings := vhaRecoveryPlanNetworkMappings(peUUIDs, peNames, [][]string{nil, nil}, azURL)
+		mappings := services.VHARecoveryPlanNetworkMappings(peUUIDs, peNames, [][]string{nil, nil}, azURL)
 		g.Expect(mappings).To(HaveLen(1))
 		g.Expect(mappings[0].AvailabilityZoneNetworkMappingList[0].RecoveryNetwork.Name).To(BeEmpty())
 		g.Expect(mappings[0].AvailabilityZoneNetworkMappingList[1].RecoveryNetwork.Name).To(BeEmpty())
@@ -420,7 +425,7 @@ func TestVHARecoveryPlanNetworkMappings_AllSubnetsInOnePlan(t *testing.T) {
 
 	t.Run("uneven subnet counts pad the shorter PE", func(t *testing.T) {
 		g := NewWithT(t)
-		mappings := vhaRecoveryPlanNetworkMappings(peUUIDs, peNames, [][]string{
+		mappings := services.VHARecoveryPlanNetworkMappings(peUUIDs, peNames, [][]string{
 			{"fd0-net0", "fd0-net1"},
 			{"fd1-net0"},
 		}, azURL)
@@ -486,7 +491,7 @@ func TestPairVHADomainSubnetsByL2(t *testing.T) {
 			subnet{subnet1b, "vlan-200-site-b", 200, "10.0.1.0/24"},
 		)
 
-		names, err := pairVHADomainSubnetsByL2(ctx, client.Client, []*infrav1.NutanixFailureDomain{
+		names, err := services.PairVHADomainSubnetsByL2(ctx, client.Client, []*infrav1.NutanixFailureDomain{
 			fd("fd-a", pe0, subnet0a, subnet0b),
 			fd("fd-b", pe1, subnet1a, subnet1b),
 		})
@@ -503,7 +508,7 @@ func TestPairVHADomainSubnetsByL2(t *testing.T) {
 			subnet{subnet1b, "vlan-100-site-b", 100, "10.0.0.0/24"},
 		)
 
-		names, err := pairVHADomainSubnetsByL2(ctx, client.Client, []*infrav1.NutanixFailureDomain{
+		names, err := services.PairVHADomainSubnetsByL2(ctx, client.Client, []*infrav1.NutanixFailureDomain{
 			fd("fd-a", pe0, subnet0a, subnet0b),
 			fd("fd-b", pe1, subnet1a, subnet1b),
 		})
@@ -523,7 +528,7 @@ func TestPairVHADomainSubnetsByL2(t *testing.T) {
 			subnet{subnet0c, "vlan-300-site-b", 300, "10.0.2.0/24"},
 		)
 
-		names, err := pairVHADomainSubnetsByL2(ctx, client.Client, []*infrav1.NutanixFailureDomain{
+		names, err := services.PairVHADomainSubnetsByL2(ctx, client.Client, []*infrav1.NutanixFailureDomain{
 			fd("fd-a", pe0, subnet0a, subnet0b),
 			fd("fd-b", pe1, subnet1a, subnet1b, subnet0c),
 		})
@@ -537,11 +542,266 @@ func TestPairVHADomainSubnetsByL2(t *testing.T) {
 			subnet{subnet1a, "vlan-999-site-b", 999, "10.9.9.0/24"},
 		)
 
-		_, err := pairVHADomainSubnetsByL2(ctx, client.Client, []*infrav1.NutanixFailureDomain{
+		_, err := services.PairVHADomainSubnetsByL2(ctx, client.Client, []*infrav1.NutanixFailureDomain{
 			fd("fd-a", pe0, subnet0a),
 			fd("fd-b", pe1, subnet1a),
 		})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "share at least one L2 network")
+	})
+}
+
+func TestGetOrMintProtectionPolicyCreationRequestID(t *testing.T) {
+	t.Run("mints and durably persists a new request ID", func(t *testing.T) {
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		scheme := runtime.NewScheme()
+		require.NoError(t, infrav1.AddToScheme(scheme))
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vha.DeepCopy()).Build()
+
+		rctx := &nctx.VHADomainContext{Context: ctx, VHADomain: vha}
+
+		requestID, err := getOrMintProtectionPolicyCreationRequestID(fakeClient, rctx)
+		require.NoError(t, err)
+		_, err = uuid.Parse(requestID)
+		require.NoError(t, err)
+		assert.Equal(t, requestID, vha.Annotations[ProtectionPolicyCreationRequestIDAnnotation])
+
+		persisted := &infrav1.NutanixVirtualHADomain{}
+		require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(vha), persisted))
+		assert.Equal(t, requestID, persisted.Annotations[ProtectionPolicyCreationRequestIDAnnotation])
+	})
+
+	t.Run("reuses a previously persisted request ID", func(t *testing.T) {
+		ctx := context.Background()
+		existing := "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+		vha := vhaDomainObj("d1", vhaClusterName)
+		vha.Annotations = map[string]string{ProtectionPolicyCreationRequestIDAnnotation: existing}
+
+		rctx := &nctx.VHADomainContext{Context: ctx, VHADomain: vha}
+
+		requestID, err := getOrMintProtectionPolicyCreationRequestID(nil, rctx)
+		require.NoError(t, err)
+		assert.Equal(t, existing, requestID)
+	})
+}
+
+func TestGetOrCreateVHADomainProtectionPolicy(t *testing.T) {
+	const (
+		ppUUID   = "pp-uuid-1"
+		peUUID0  = "pe-uuid-0"
+		peUUID1  = "pe-uuid-1"
+		pcExtID  = "pc-ext-id"
+		catExtID = "cat-ext-id"
+	)
+
+	categories := []infrav1.NutanixCategoryIdentifier{
+		{Key: VHADomainDefaultCategoryKey, Value: "k8s-vha-capx-d1-default-0"},
+		{Key: VHADomainDefaultCategoryKey, Value: "k8s-vha-capx-d1-default-1"},
+	}
+	peUUIDs := []string{peUUID0, peUUID1}
+	ppName := vhaProtectionPolicyName("d1")
+
+	expectCategoryLookups := func(mockClient *MockConvergedClientWrapper, ctx context.Context) {
+		mockClient.MockCategories.EXPECT().List(ctx, gomock.Any()).Return([]prismModels.Category{{
+			ExtId: ptr.To(catExtID),
+			Key:   ptr.To(VHADomainDefaultCategoryKey),
+			Value: ptr.To("k8s-vha-capx-d1-default-0"),
+		}}, nil)
+		mockClient.MockCategories.EXPECT().List(ctx, gomock.Any()).Return([]prismModels.Category{{
+			ExtId: ptr.To(catExtID + "-1"),
+			Key:   ptr.To(VHADomainDefaultCategoryKey),
+			Value: ptr.To("k8s-vha-capx-d1-default-1"),
+		}}, nil)
+	}
+
+	expectDomainManager := func(mockClient *MockConvergedClientWrapper, ctx context.Context) {
+		mockClient.MockDomainManager.EXPECT().List(ctx).Return([]prismModels.DomainManager{{
+			ExtId: ptr.To(pcExtID),
+		}}, nil)
+	}
+
+	newFakeReconciler := func(t *testing.T, vha *infrav1.NutanixVirtualHADomain) *NutanixVirtualHADomainReconciler {
+		t.Helper()
+		scheme := runtime.NewScheme()
+		require.NoError(t, infrav1.AddToScheme(scheme))
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vha.DeepCopy()).Build()
+		return &NutanixVirtualHADomainReconciler{Client: fakeClient, Scheme: scheme}
+	}
+
+	t.Run("Spec UUID present hits Get and skips Create", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		vha.Spec.ProtectionPolicy = &infrav1.NutanixResourceIdentifier{
+			Type: infrav1.NutanixIdentifierUUID,
+			UUID: ptr.To(ppUUID),
+		}
+		mockClient := NewMockConvergedClient(ctrl)
+		mockClient.MockProtectionPolicies.EXPECT().Get(ctx, ppUUID).Return(&dpModels.ProtectionPolicy{
+			ExtId: ptr.To(ppUUID),
+			Name:  ptr.To(ppName),
+		}, nil)
+
+		r := &NutanixVirtualHADomainReconciler{}
+		rctx := &nctx.VHADomainContext{
+			Context:         ctx,
+			ConvergedClient: mockClient.Client,
+			VHADomain:       vha,
+		}
+
+		got, err := r.getOrCreateVHADomainProtectionPolicy(rctx, categories, peUUIDs)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.True(t, got.IsUUID())
+		assert.Equal(t, ppUUID, *got.UUID)
+	})
+
+	t.Run("Spec UUID 404 falls back to name adopt without Create", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		vha.Spec.ProtectionPolicy = &infrav1.NutanixResourceIdentifier{
+			Type: infrav1.NutanixIdentifierUUID,
+			UUID: ptr.To("stale-uuid"),
+		}
+		r := newFakeReconciler(t, vha)
+		mockClient := NewMockConvergedClient(ctrl)
+		mockClient.MockProtectionPolicies.EXPECT().Get(ctx, "stale-uuid").Return(
+			nil, &converged.APIError{Kind: converged.ErrNotFound, Message: "not found"})
+		mockClient.MockProtectionPolicies.EXPECT().List(ctx, gomock.Any()).Return([]dpModels.ProtectionPolicy{{
+			ExtId: ptr.To(ppUUID),
+			Name:  ptr.To(ppName),
+		}}, nil)
+
+		rctx := &nctx.VHADomainContext{
+			Context:         ctx,
+			ConvergedClient: mockClient.Client,
+			VHADomain:       vha,
+		}
+
+		got, err := r.getOrCreateVHADomainProtectionPolicy(rctx, categories, peUUIDs)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, ppUUID, *got.UUID)
+		assert.Equal(t, ppUUID, *vha.Spec.ProtectionPolicy.UUID)
+
+		persisted := &infrav1.NutanixVirtualHADomain{}
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(vha), persisted))
+		require.NotNil(t, persisted.Spec.ProtectionPolicy)
+		assert.Equal(t, ppUUID, *persisted.Spec.ProtectionPolicy.UUID)
+	})
+
+	t.Run("name miss creates with request-id and records Spec UUID", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		r := newFakeReconciler(t, vha)
+		mockClient := NewMockConvergedClient(ctrl)
+
+		mockClient.MockProtectionPolicies.EXPECT().List(ctx, gomock.Any()).Return([]dpModels.ProtectionPolicy{}, nil)
+		expectDomainManager(mockClient, ctx)
+		expectCategoryLookups(mockClient, ctx)
+		mockClient.MockProtectionPolicies.EXPECT().Create(ctxWithRequestID(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, in *dpModels.ProtectionPolicy) (*dpModels.ProtectionPolicy, error) {
+				assert.Equal(t, ppName, *in.Name)
+				in.ExtId = ptr.To(ppUUID)
+				return in, nil
+			},
+		)
+
+		rctx := &nctx.VHADomainContext{
+			Context:         ctx,
+			ConvergedClient: mockClient.Client,
+			VHADomain:       vha,
+		}
+
+		got, err := r.getOrCreateVHADomainProtectionPolicy(rctx, categories, peUUIDs)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, ppUUID, *got.UUID)
+		assert.Equal(t, ppUUID, *vha.Spec.ProtectionPolicy.UUID)
+		assert.Empty(t, vha.Annotations[ProtectionPolicyCreationRequestIDAnnotation])
+
+		persisted := &infrav1.NutanixVirtualHADomain{}
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(vha), persisted))
+		require.NotNil(t, persisted.Spec.ProtectionPolicy)
+		assert.Equal(t, ppUUID, *persisted.Spec.ProtectionPolicy.UUID)
+		assert.Empty(t, persisted.Annotations[ProtectionPolicyCreationRequestIDAnnotation])
+	})
+
+	t.Run("Create fails but name find adopts", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ctx := context.Background()
+		vha := vhaDomainObj("d1", vhaClusterName)
+		r := newFakeReconciler(t, vha)
+		mockClient := NewMockConvergedClient(ctrl)
+
+		mockClient.MockProtectionPolicies.EXPECT().List(ctx, gomock.Any()).Return([]dpModels.ProtectionPolicy{}, nil)
+		expectDomainManager(mockClient, ctx)
+		expectCategoryLookups(mockClient, ctx)
+		mockClient.MockProtectionPolicies.EXPECT().Create(ctxWithRequestID(), gomock.Any()).Return(
+			nil, errors.New("create conflict"))
+		mockClient.MockProtectionPolicies.EXPECT().List(ctx, gomock.Any()).Return([]dpModels.ProtectionPolicy{{
+			ExtId: ptr.To(ppUUID),
+			Name:  ptr.To(ppName),
+		}}, nil)
+
+		rctx := &nctx.VHADomainContext{
+			Context:         ctx,
+			ConvergedClient: mockClient.Client,
+			VHADomain:       vha,
+		}
+
+		got, err := r.getOrCreateVHADomainProtectionPolicy(rctx, categories, peUUIDs)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, ppUUID, *got.UUID)
+		assert.Equal(t, ppUUID, *vha.Spec.ProtectionPolicy.UUID)
+		assert.Empty(t, vha.Annotations[ProtectionPolicyCreationRequestIDAnnotation])
+	})
+
+	t.Run("Create fails and name miss keeps request-id", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ctx := context.Background()
+		existingRequestID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+		vha := vhaDomainObj("d1", vhaClusterName)
+		vha.Annotations = map[string]string{
+			ProtectionPolicyCreationRequestIDAnnotation: existingRequestID,
+		}
+		r := newFakeReconciler(t, vha)
+
+		mockClient := NewMockConvergedClient(ctrl)
+		mockClient.MockProtectionPolicies.EXPECT().List(ctx, gomock.Any()).Return([]dpModels.ProtectionPolicy{}, nil).Times(2)
+		expectDomainManager(mockClient, ctx)
+		expectCategoryLookups(mockClient, ctx)
+		mockClient.MockProtectionPolicies.EXPECT().Create(ctxWithRequestID(), gomock.Any()).Return(
+			nil, errors.New("temporary create failure"))
+
+		rctx := &nctx.VHADomainContext{
+			Context:         ctx,
+			ConvergedClient: mockClient.Client,
+			VHADomain:       vha,
+		}
+
+		got, err := r.getOrCreateVHADomainProtectionPolicy(rctx, categories, peUUIDs)
+		require.Error(t, err)
+		assert.Nil(t, got)
+		assert.Equal(t, existingRequestID, vha.Annotations[ProtectionPolicyCreationRequestIDAnnotation])
+		assert.Contains(t, err.Error(), "failed to create protection policy")
+
+		persisted := &infrav1.NutanixVirtualHADomain{}
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(vha), persisted))
+		assert.Equal(t, existingRequestID, persisted.Annotations[ProtectionPolicyCreationRequestIDAnnotation])
 	})
 }

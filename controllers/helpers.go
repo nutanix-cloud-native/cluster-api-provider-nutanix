@@ -98,6 +98,17 @@ const (
 	// while metadata (including annotations) passes through unchanged.
 	VMCreationRequestIDAnnotation = "capx.nutanix.com/vm-creation-request-id"
 
+	// ProtectionPolicyCreationRequestIDAnnotation holds the idempotency key (Ntnx-Request-Id)
+	// used for the Protection Policy Create call on a NutanixVirtualHADomain. It is minted
+	// once and persisted before the first Create attempt, then reused by every later reconcile
+	// so a retried Create returns the original result instead of creating a second policy.
+	// It lives in an annotation, not status, for the same clusterctl-move reason as
+	// VMCreationRequestIDAnnotation.
+	ProtectionPolicyCreationRequestIDAnnotation = "capx.nutanix.com/protection-policy-creation-request-id"
+
+	// prismNameMaxLen is Prism Central's maximum length for category values.
+	prismNameMaxLen = 64
+
 	// VMCreateRetryAfterAnnotation is an RFC3339 timestamp. While it is in the future, CAPX
 	// must not mint a new create request-id or call Prism CreateVm. The annotation is durable
 	// across reconcile re-entry and controller restarts; RequeueAfter alone is not.
@@ -1399,6 +1410,130 @@ func getNutanixMetroSiteObject(ctx context.Context, ctlclient client.Client, obj
 // on a single object.
 func vHADomainName(clusterName, metroName string) string {
 	return fmt.Sprintf("%s-%s", clusterName, metroName)
+}
+
+// vhaCategoryValue returns the category value generated for a vHA domain's
+// movement group at the given prism-element index. The category key is shared
+// across all clusters (VHADomainDefaultCategoryKey).
+func vhaCategoryValue(vHADomainName, group string, idx int) (string, error) {
+	value := fmt.Sprintf("k8s-vha-capx-%s-%s-%d", vHADomainName, group, idx)
+	if len(value) > prismNameMaxLen {
+		return "", fmt.Errorf("generated category value %q is %d characters; Prism Central limits category values to %d", value, len(value), prismNameMaxLen)
+	}
+	return value, nil
+}
+
+// vhaRecoveryPlanName returns the recovery plan name generated for a vHA domain's
+// movement group at the given primary prism-element index.
+func vhaRecoveryPlanName(vHADomainName, group string, idx int) string {
+	return fmt.Sprintf("k8s-vha-capx-%s-%s-%d", vHADomainName, group, idx)
+}
+
+// vhaProtectionPolicyName returns the protection policy name generated for a vHA domain.
+func vhaProtectionPolicyName(vHADomainName string) string {
+	return fmt.Sprintf("k8s-vha-capx-%s", vHADomainName)
+}
+
+// getOrMintProtectionPolicyCreationRequestID returns the idempotency key to use for the
+// Protection Policy Create call. If the NutanixVirtualHADomain doesn't already have one
+// recorded, a new UUID is minted and durably persisted as an annotation before this
+// returns, so every later reconcile reuses the exact same key. Reusing it turns a
+// retried Create into a no-op that returns the original result instead of creating a
+// second protection policy.
+//
+// It is stored as an annotation rather than in status because clusterctl move drops
+// status on Create for objects with the status subresource enabled, while metadata
+// (including annotations) passes through unchanged.
+func getOrMintProtectionPolicyCreationRequestID(
+	ctlclient client.Client,
+	rctx *nctx.VHADomainContext,
+) (string, error) {
+	if requestID := rctx.VHADomain.Annotations[ProtectionPolicyCreationRequestIDAnnotation]; requestID != "" {
+		return requestID, nil
+	}
+
+	// Patch a copy, not rctx.VHADomain. The client overwrites the object it is given with
+	// the API server's response, which would discard every change made in memory earlier
+	// in this reconcile that is not persisted yet (finalizer, generated Spec fields).
+	// Those stay on rctx.VHADomain and are persisted by the deferred patch in Reconcile.
+	requestID := uuid.NewString()
+	patched := rctx.VHADomain.DeepCopy()
+	if patched.Annotations == nil {
+		patched.Annotations = map[string]string{}
+	}
+	patched.Annotations[ProtectionPolicyCreationRequestIDAnnotation] = requestID
+
+	if err := ctlclient.Patch(rctx.Context, patched, client.MergeFrom(rctx.VHADomain)); err != nil {
+		return "", fmt.Errorf("failed to persist protection policy creation request id: %w", err)
+	}
+
+	if rctx.VHADomain.Annotations == nil {
+		rctx.VHADomain.Annotations = map[string]string{}
+	}
+	rctx.VHADomain.Annotations[ProtectionPolicyCreationRequestIDAnnotation] = requestID
+
+	return requestID, nil
+}
+
+// recordProtectionPolicyIdentity persists Spec.ProtectionPolicy as a UUID identifier
+// immediately after a policy is found or created, so a later reconcile (or a Spec
+// restore after a partial ensure failure) can Get by UUID instead of racing Prism's
+// name-search index. The in-memory object is updated even when the patch fails so the
+// end-of-reconcile patch retries it.
+func recordProtectionPolicyIdentity(
+	ctlclient client.Client,
+	rctx *nctx.VHADomainContext,
+	ppUUID string,
+) (*infrav1.NutanixResourceIdentifier, error) {
+	identifier := &infrav1.NutanixResourceIdentifier{
+		Type: infrav1.NutanixIdentifierUUID,
+		UUID: ptr.To(ppUUID),
+	}
+
+	patched := rctx.VHADomain.DeepCopy()
+	patched.Spec.ProtectionPolicy = identifier
+	err := ctlclient.Patch(rctx.Context, patched, client.MergeFrom(rctx.VHADomain))
+	rctx.VHADomain.Spec.ProtectionPolicy = identifier
+	if err != nil {
+		return identifier, fmt.Errorf("failed to persist protection policy identity: %w", err)
+	}
+	return identifier, nil
+}
+
+// clearProtectionPolicyCreationRequestID removes the sticky create request-id once a
+// protection policy has been adopted or created successfully.
+func clearProtectionPolicyCreationRequestID(
+	ctlclient client.Client,
+	rctx *nctx.VHADomainContext,
+) error {
+	if rctx.VHADomain.Annotations[ProtectionPolicyCreationRequestIDAnnotation] == "" {
+		return nil
+	}
+
+	patched := rctx.VHADomain.DeepCopy()
+	delete(patched.Annotations, ProtectionPolicyCreationRequestIDAnnotation)
+	if err := ctlclient.Patch(rctx.Context, patched, client.MergeFrom(rctx.VHADomain)); err != nil {
+		return fmt.Errorf("failed to clear protection policy creation request id: %w", err)
+	}
+	delete(rctx.VHADomain.Annotations, ProtectionPolicyCreationRequestIDAnnotation)
+	return nil
+}
+
+// adoptProtectionPolicyIdentity records the policy UUID in Spec and clears the create
+// request-id so a later reconcile does not replay Create.
+func adoptProtectionPolicyIdentity(
+	ctlclient client.Client,
+	rctx *nctx.VHADomainContext,
+	ppUUID string,
+) (*infrav1.NutanixResourceIdentifier, error) {
+	identifier, err := recordProtectionPolicyIdentity(ctlclient, rctx, ppUUID)
+	if err != nil {
+		return identifier, err
+	}
+	if clearErr := clearProtectionPolicyCreationRequestID(ctlclient, rctx); clearErr != nil {
+		return identifier, clearErr
+	}
+	return identifier, nil
 }
 
 func getNutanixVHADomainObject(ctx context.Context, ctlclient client.Client, objectName, namespace string) (*infrav1.NutanixVirtualHADomain, error) {

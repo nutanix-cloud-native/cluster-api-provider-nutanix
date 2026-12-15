@@ -24,8 +24,6 @@ import (
 	"strings"
 	"time"
 
-	dpModels "github.com/nutanix/ntnx-api-golang-clients/datapolicies-go-client/v4/models/datapolicies/v4/config"
-	dpCommon "github.com/nutanix/ntnx-api-golang-clients/datapolicies-go-client/v4/models/dataprotection/v4/common"
 	corev1 "k8s.io/api/core/v1"
 	kapierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -49,7 +47,6 @@ import (
 	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/services"
 	"github.com/nutanix-cloud-native/prism-go-client/converged"
 	v4Converged "github.com/nutanix-cloud-native/prism-go-client/converged/v4"
-	v3models "github.com/nutanix-cloud-native/prism-go-client/v3/models"
 )
 
 const (
@@ -58,9 +55,6 @@ const (
 
 	// vhaDefaultMovementGroup is the name of the single movement group generated for a vHA domain.
 	vhaDefaultMovementGroup = "default"
-
-	// prismNameMaxLen is Prism Central's maximum length for category values.
-	prismNameMaxLen = 64
 
 	// vhaResyncInterval is how often a successfully-reconciled vHADomain is re-enqueued so that its
 	// Prism Central resources (categories, protection policy, recovery plans) are re-validated.
@@ -377,7 +371,7 @@ func (r *NutanixVirtualHADomainReconciler) ensureVHADomainPCResources(
 	// describe the same L2 network on their respective PEs. This runs before the
 	// ready short-circuit so a metro whose subnets no longer share any L2 network
 	// fails reconciliation even after the vHA domain has been marked ready.
-	subnetNames, err := pairVHADomainSubnetsByL2(rctx.Context, rctx.ConvergedClient, failureDomains)
+	subnetNames, err := services.PairVHADomainSubnetsByL2(rctx.Context, rctx.ConvergedClient, failureDomains)
 	if err != nil {
 		return err
 	}
@@ -404,7 +398,7 @@ func (r *NutanixVirtualHADomainReconciler) ensureVHADomainPCResources(
 		peNames[i] = fd.Spec.PrismElementCluster.String()
 	}
 
-	azURL, err := getDomainManagerExtId(rctx)
+	azURL, err := services.GetDomainManagerExtId(rctx.Context, rctx.ConvergedClient)
 	if err != nil {
 		return fmt.Errorf("failed to get local availability zone URL: %w", err)
 	}
@@ -586,7 +580,7 @@ func (r *NutanixVirtualHADomainReconciler) validateProtectionPolicyExists(
 		return fmt.Errorf("failed to validate protection policy %s: %w", display, err)
 	}
 	if pp.IsName() {
-		found, err := findProtectionPolicyByName(rctx, *pp.Name)
+		found, err := services.FindProtectionPolicyByName(rctx.Context, rctx.ConvergedClient, *pp.Name)
 		if err != nil {
 			return fmt.Errorf("failed to validate protection policy %s: %w", display, err)
 		}
@@ -615,7 +609,7 @@ func (r *NutanixVirtualHADomainReconciler) validateRecoveryPlanExists(
 		return fmt.Errorf("failed to validate recovery plan %s: %w", display, err)
 	}
 	rpName := vhaRecoveryPlanName(rctx.VHADomain.Name, group, idx)
-	found, err := findRecoveryPlanByName(rctx, rpName)
+	found, err := services.FindRecoveryPlanByName(rctx.Context, rctx.NutanixClient.V3, rpName)
 	if err != nil {
 		return fmt.Errorf("failed to validate recovery plan %s: %w", display, err)
 	}
@@ -623,28 +617,6 @@ func (r *NutanixVirtualHADomainReconciler) validateRecoveryPlanExists(
 		return fmt.Errorf("recovery plan %s no longer exists in Prism Central", display)
 	}
 	return nil
-}
-
-// vhaCategoryValue returns the category value generated for a vHA domain's
-// movement group at the given prism-element index. The category key is shared
-// across all clusters (VHADomainDefaultCategoryKey).
-func vhaCategoryValue(vHADomainName, group string, idx int) (string, error) {
-	value := fmt.Sprintf("k8s-vha-capx-%s-%s-%d", vHADomainName, group, idx)
-	if len(value) > prismNameMaxLen {
-		return "", fmt.Errorf("generated category value %q is %d characters; Prism Central limits category values to %d", value, len(value), prismNameMaxLen)
-	}
-	return value, nil
-}
-
-// vhaRecoveryPlanName returns the recovery plan name generated for a vHA domain's
-// movement group at the given primary prism-element index.
-func vhaRecoveryPlanName(vHADomainName, group string, idx int) string {
-	return fmt.Sprintf("k8s-vha-capx-%s-%s-%d", vHADomainName, group, idx)
-}
-
-// vhaProtectionPolicyName returns the protection policy name generated for a vHA domain.
-func vhaProtectionPolicyName(vHADomainName string) string {
-	return fmt.Sprintf("k8s-vha-capx-%s", vHADomainName)
 }
 
 // getOrCreateVHADomainGroupCategories generates one category per failure domain
@@ -683,6 +655,10 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainGroupCategories(
 // policy for the vHA domain. The policy protects VMs tagged with the vHA
 // categories using synchronous replication (RPO=0) between the two PEs. The
 // returned identifier is always resolved to a UUID.
+//
+// Lookup order mirrors getOrCreateVM: Spec UUID first, then deterministic name,
+// then Create behind a durable Prism request-id. On create conflict or failure,
+// a name re-find adopts an existing policy instead of leaving Spec empty.
 func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainProtectionPolicy(
 	rctx *nctx.VHADomainContext,
 	categories []infrav1.NutanixCategoryIdentifier,
@@ -691,23 +667,41 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainProtectionPolicy(
 	log := ctrl.LoggerFrom(rctx.Context)
 	ppName := vhaProtectionPolicyName(rctx.VHADomain.Name)
 
-	existing, err := findProtectionPolicyByName(rctx, ppName)
+	if pp := rctx.VHADomain.Spec.ProtectionPolicy; pp != nil && pp.IsUUID() {
+		existing, err := rctx.ConvergedClient.DataPolicies.ProtectionPolicies.Get(rctx.Context, *pp.UUID)
+		if err == nil && existing != nil && existing.ExtId != nil {
+			log.Info("Protection policy already recorded in Spec", "name", ppName, "uuid", *existing.ExtId)
+			return &infrav1.NutanixResourceIdentifier{
+				Type: infrav1.NutanixIdentifierUUID,
+				UUID: existing.ExtId,
+			}, nil
+		}
+		if err != nil && !converged.IsNotFound(err) {
+			return nil, fmt.Errorf("failed to get protection policy %s by UUID: %w", *pp.UUID, err)
+		}
+		log.Info("Protection policy UUID from Spec not found in Prism Central; falling back to name lookup",
+			"uuid", *pp.UUID, "name", ppName)
+	}
+
+	existing, err := services.FindProtectionPolicyByName(rctx.Context, rctx.ConvergedClient, ppName)
 	if err != nil {
 		return nil, err
 	}
 	if existing != nil && existing.ExtId != nil {
 		log.Info("Protection policy already exists", "name", ppName, "uuid", *existing.ExtId)
-		return &infrav1.NutanixResourceIdentifier{
-			Type: infrav1.NutanixIdentifierUUID,
-			UUID: existing.ExtId,
-		}, nil
+		return adoptProtectionPolicyIdentity(r.Client, rctx, *existing.ExtId)
 	}
 
 	if len(peUUIDs) != 2 {
 		return nil, fmt.Errorf("expected exactly 2 prism elements for the metro to create protection policy, got %d", len(peUUIDs))
 	}
 
-	pcExtId, err := getDomainManagerExtId(rctx)
+	requestID, err := getOrMintProtectionPolicyCreationRequestID(r.Client, rctx)
+	if err != nil {
+		return nil, err
+	}
+
+	pcExtId, err := services.GetDomainManagerExtId(rctx.Context, rctx.ConvergedClient)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get Prism Central ExtId: %w", err)
 	}
@@ -727,57 +721,32 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainProtectionPolicy(
 		categoryExtIds = append(categoryExtIds, *cat.ExtId)
 	}
 
-	subLoc0 := dpModels.NewNutanixCluster()
-	subLoc0.ClusterExtIds = []string{peUUIDs[0]}
-	loc0 := dpModels.NewReplicationLocation()
-	loc0.Label = ptr.To("loc-0")
-	loc0.DomainManagerExtId = ptr.To(pcExtId)
-	loc0.IsPrimary = ptr.To(true)
-	if err := loc0.SetReplicationSubLocation(*subLoc0); err != nil {
-		return nil, fmt.Errorf("failed to set replication sub-location for loc-0: %w", err)
-	}
-
-	subLoc1 := dpModels.NewNutanixCluster()
-	subLoc1.ClusterExtIds = []string{peUUIDs[1]}
-	loc1 := dpModels.NewReplicationLocation()
-	loc1.Label = ptr.To("loc-1")
-	loc1.DomainManagerExtId = ptr.To(pcExtId)
-	if err := loc1.SetReplicationSubLocation(*subLoc1); err != nil {
-		return nil, fmt.Errorf("failed to set replication sub-location for loc-1: %w", err)
-	}
-
-	schedule0to1 := dpModels.NewSchedule()
-	schedule0to1.RecoveryPointObjectiveTimeSeconds = ptr.To(0)
-	schedule0to1.RecoveryPointType = dpCommon.RECOVERYPOINTTYPE_CRASH_CONSISTENT.Ref()
-
-	schedule1to0 := dpModels.NewSchedule()
-	schedule1to0.RecoveryPointObjectiveTimeSeconds = ptr.To(0)
-	schedule1to0.RecoveryPointType = dpCommon.RECOVERYPOINTTYPE_CRASH_CONSISTENT.Ref()
-
-	ppInput := &dpModels.ProtectionPolicy{
-		Name:        ptr.To(ppName),
-		Description: ptr.To(fmt.Sprintf("CAPX vHA domain protection policy for %s", rctx.VHADomain.Name)),
-		CategoryIds: categoryExtIds,
-		ReplicationLocations: []dpModels.ReplicationLocation{
-			*loc0,
-			*loc1,
-		},
-		ReplicationConfigurations: []dpModels.ReplicationConfiguration{
-			{
-				SourceLocationLabel: ptr.To("loc-0"),
-				RemoteLocationLabel: ptr.To("loc-1"),
-				Schedule:            schedule0to1,
-			},
-			{
-				SourceLocationLabel: ptr.To("loc-1"),
-				RemoteLocationLabel: ptr.To("loc-0"),
-				Schedule:            schedule1to0,
-			},
-		},
-	}
-
-	resp, err := rctx.ConvergedClient.DataPolicies.ProtectionPolicies.Create(rctx.Context, ppInput)
+	ppInput, err := services.BuildVHAProtectionPolicy(
+		ppName,
+		fmt.Sprintf("CAPX vHA domain protection policy for %s", rctx.VHADomain.Name),
+		pcExtId,
+		peUUIDs,
+		categoryExtIds,
+	)
 	if err != nil {
+		return nil, err
+	}
+
+	createCtx := v4Converged.WithRequestID(rctx.Context, requestID)
+	resp, err := rctx.ConvergedClient.DataPolicies.ProtectionPolicies.Create(createCtx, ppInput)
+	if err != nil {
+		// Create may have succeeded in Prism while the client saw a failure (or a
+		// conflict). Re-find by name and adopt so Spec is not left empty.
+		adopted, adoptErr := services.FindProtectionPolicyByName(rctx.Context, rctx.ConvergedClient, ppName)
+		if adoptErr != nil {
+			return nil, fmt.Errorf("failed to create protection policy %s: %w (re-find also failed: %v)", ppName, err, adoptErr)
+		}
+		if adopted != nil && adopted.ExtId != nil {
+			log.Info("Adopting protection policy found after Create error",
+				"name", ppName, "uuid", *adopted.ExtId, "createError", err)
+			return adoptProtectionPolicyIdentity(r.Client, rctx, *adopted.ExtId)
+		}
+		// Keep the request-id so a later reconcile replays the same Prism create.
 		return nil, fmt.Errorf("failed to create protection policy %s: %w", ppName, err)
 	}
 	if resp == nil || resp.ExtId == nil {
@@ -785,10 +754,7 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainProtectionPolicy(
 	}
 
 	log.Info("Created protection policy", "name", ppName, "uuid", *resp.ExtId)
-	return &infrav1.NutanixResourceIdentifier{
-		Type: infrav1.NutanixIdentifierUUID,
-		UUID: resp.ExtId,
-	}, nil
+	return adoptProtectionPolicyIdentity(r.Client, rctx, *resp.ExtId)
 }
 
 // getOrCreateVHADomainRecoveryPlan creates or retrieves the recovery plan whose
@@ -813,7 +779,7 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainRecoveryPlan(
 
 	rpName := vhaRecoveryPlanName(rctx.VHADomain.Name, group, primaryIndex)
 
-	existing, err := findRecoveryPlanByName(rctx, rpName)
+	existing, err := services.FindRecoveryPlanByName(rctx.Context, rctx.NutanixClient.V3, rpName)
 	if err != nil {
 		return nil, err
 	}
@@ -825,82 +791,22 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainRecoveryPlan(
 		}, nil
 	}
 
-	categoryKey := VHADomainDefaultCategoryKey
 	categoryVal, err := vhaCategoryValue(rctx.VHADomain.Name, group, primaryIndex)
 	if err != nil {
 		return nil, err
 	}
 
-	networkMappingList := vhaRecoveryPlanNetworkMappings(peUUIDs, peNames, subnetNames, azURL)
-
-	rpInput := &v3models.RecoveryPlanIntentInput{
-		APIVersion: "3.1",
-		Metadata: &v3models.RecoveryPlanMetadata{
-			Kind: "recovery_plan",
-		},
-		Spec: &v3models.RecoveryPlan{
-			Name:        ptr.To(rpName),
-			Description: fmt.Sprintf("CAPX vHA domain recovery plan for %s movement group %q (primary: index %d)", rctx.VHADomain.Name, group, primaryIndex),
-			Resources: &v3models.RecoveryPlanResources{
-				StageList: []*v3models.RecoveryPlanStage{
-					{
-						StageWork: &v3models.RecoveryPlanStageStageWork{
-							RecoverEntities: &v3models.RecoverEntities{
-								EntityInfoList: []*v3models.RecoverEntitiesEntityInfoListItems0{
-									{
-										Categories: map[string]string{
-											categoryKey: categoryVal,
-										},
-										ScriptList:                []*v3models.RecoveryPlanScriptConfig{},
-										VolumeGroupAttachmentList: []*v3models.RecoverEntitiesEntityInfoListItems0VolumeGroupAttachmentListItems0{},
-									},
-								},
-							},
-						},
-						DelayTimeSecs: ptr.To(int64(0)),
-					},
-				},
-				VolumeGroupRecoveryInfoList: []*v3models.RecoveryPlanVolumeGroupRecoveryInfo{
-					{
-						CategoryFilter: &v3models.CategoryFilter{
-							Params: map[string][]string{
-								categoryKey: {categoryVal},
-							},
-							Type:     ptr.To("CATEGORIES_MATCH_ANY"),
-							KindList: []string{},
-						},
-						VolumeGroupConfigInfoList: []*v3models.RecoveryPlanVolumeGroupRecoveryInfoVolumeGroupConfigInfoListItems0{},
-					},
-				},
-				Parameters: &v3models.RecoveryPlanResourcesParameters{
-					PrimaryLocationIndex:     int64(primaryIndex),
-					DataServiceIPMappingList: []*v3models.RecoveryPlanResourcesParametersDataServiceIPMappingListItems0{},
-					FloatingIPAssignmentList: []*v3models.RecoveryPlanResourcesParametersFloatingIPAssignmentListItems0{},
-					NetworkMappingList:       networkMappingList,
-					WitnessConfigurationList: []*v3models.WitnessConfiguration{
-						{
-							WitnessAddress:             azURL,
-							WitnessFailoverTimeoutSecs: 30,
-						},
-					},
-					AvailabilityZoneList: []*v3models.AvailabilityZoneInformation{
-						{
-							AvailabilityZoneURL: ptr.To(azURL),
-							ClusterReferenceList: []*v3models.ClusterReference{
-								{Kind: "cluster", Name: peNames[0], UUID: ptr.To(peUUIDs[0])},
-							},
-						},
-						{
-							AvailabilityZoneURL: ptr.To(azURL),
-							ClusterReferenceList: []*v3models.ClusterReference{
-								{Kind: "cluster", Name: peNames[1], UUID: ptr.To(peUUIDs[1])},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	rpInput := services.BuildVHARecoveryPlanIntentInput(
+		rpName,
+		fmt.Sprintf("CAPX vHA domain recovery plan for %s movement group %q (primary: index %d)", rctx.VHADomain.Name, group, primaryIndex),
+		VHADomainDefaultCategoryKey,
+		categoryVal,
+		azURL,
+		peUUIDs,
+		peNames,
+		subnetNames,
+		primaryIndex,
+	)
 
 	resp, err := rctx.NutanixClient.V3.CreateRecoveryPlan(rctx.Context, rpInput)
 	if err != nil {
@@ -1046,176 +952,4 @@ func (r *NutanixVirtualHADomainReconciler) deleteVHADomainCategories(rctx *nctx.
 		}
 	}
 	return nil
-}
-
-func getDomainManagerExtId(rctx *nctx.VHADomainContext) (string, error) {
-	domainManagers, err := rctx.ConvergedClient.DomainManager.List(rctx.Context)
-	if err != nil {
-		return "", fmt.Errorf("failed to list domain managers: %w", err)
-	}
-	if len(domainManagers) == 0 {
-		return "", fmt.Errorf("no domain managers found")
-	}
-	if domainManagers[0].ExtId == nil {
-		return "", fmt.Errorf("domain manager has no ExtId")
-	}
-	return *domainManagers[0].ExtId, nil
-}
-
-func findProtectionPolicyByName(rctx *nctx.VHADomainContext, name string) (*dpModels.ProtectionPolicy, error) {
-	policies, err := rctx.ConvergedClient.DataPolicies.ProtectionPolicies.List(
-		rctx.Context, converged.WithFilter(fmt.Sprintf("name eq '%s'", name)),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list protection policies: %w", err)
-	}
-
-	for i := range policies {
-		if policies[i].Name != nil && *policies[i].Name == name {
-			return &policies[i], nil
-		}
-	}
-	return nil, nil
-}
-
-// vhaRecoveryPlanNetworkMappings builds a single recovery plan's NetworkMappingList.
-// One list entry is created per subnet index so every FD subnet is included in the
-// same plan: subnet j of PE 0 maps to subnet j of PE 1.
-func vhaRecoveryPlanNetworkMappings(
-	peUUIDs, peNames []string,
-	subnetNames [][]string,
-	azURL string,
-) []*v3models.RecoveryPlanResourcesParametersNetworkMappingListItems0 {
-	mappingCount := 1
-	for _, names := range subnetNames {
-		if len(names) > mappingCount {
-			mappingCount = len(names)
-		}
-	}
-	networkMappingList := make([]*v3models.RecoveryPlanResourcesParametersNetworkMappingListItems0, 0, mappingCount)
-	for subnetIdx := 0; subnetIdx < mappingCount; subnetIdx++ {
-		networkMappingAZList := make(
-			[]*v3models.RecoveryPlanResourcesParametersNetworkMappingListItems0AvailabilityZoneNetworkMappingListItems0,
-			0, len(peUUIDs),
-		)
-		for i := range peUUIDs {
-			subnetName := ""
-			if i < len(subnetNames) && subnetIdx < len(subnetNames[i]) {
-				subnetName = subnetNames[i][subnetIdx]
-			}
-			networkMappingAZList = append(networkMappingAZList,
-				&v3models.RecoveryPlanResourcesParametersNetworkMappingListItems0AvailabilityZoneNetworkMappingListItems0{
-					AvailabilityZoneURL: ptr.To(azURL),
-					ClusterReferenceList: []*v3models.ClusterReference{
-						{Kind: "cluster", Name: peNames[i], UUID: ptr.To(peUUIDs[i])},
-					},
-					RecoveryNetwork: &v3models.RecoveryPlanNetwork{
-						Name:       subnetName,
-						SubnetList: []*v3models.RecoveryPlanSubnetConfig{},
-					},
-					RecoveryIPAssignmentList: []*v3models.RecoveryPlanVMIPAssignment{},
-					TestIPAssignmentList:     []*v3models.RecoveryPlanVMIPAssignment{},
-				},
-			)
-		}
-		networkMappingList = append(networkMappingList, &v3models.RecoveryPlanResourcesParametersNetworkMappingListItems0{
-			AvailabilityZoneNetworkMappingList: networkMappingAZList,
-		})
-	}
-	return networkMappingList
-}
-
-// pairVHADomainSubnetsByL2 pairs the two metro failure domains' subnets by L2
-// network (network layer, VLAN ID/VNI and CIDR) via subnetNetworkKeys. Prism
-// names/UUIDs may differ between the two PEs, so subnets are matched on their L2
-// key rather than by list position.
-//
-// Only subnets that have a matching peer on the other failure domain are kept:
-// if fd0 lists 2 subnets and fd1 lists 3, and 2 of them share L2 networks, the
-// unpaired subnet is ignored and only the 2 matched pairs are returned. The two
-// failure domains therefore no longer need to list the same number of subnets.
-//
-// The returned slice is positionally aligned to failureDomains order:
-// subnetNames[0][j] and subnetNames[1][j] describe the same L2 network on
-// failureDomains[0] and failureDomains[1] respectively. It returns an error when
-// no shared L2 network exists, since a metro vHA recovery plan requires at least
-// one common network to map between the PEs.
-func pairVHADomainSubnetsByL2(
-	ctx context.Context,
-	client *v4Converged.Client,
-	failureDomains []*infrav1.NutanixFailureDomain,
-) ([][]string, error) {
-	if len(failureDomains) != 2 {
-		return nil, fmt.Errorf("vHA domain requires a metro with exactly 2 failure domains, got %d", len(failureDomains))
-	}
-	fd0, fd1 := failureDomains[0], failureDomains[1]
-
-	keys0, err := services.SubnetNetworkKeys(ctx, client, fd0.Spec.Subnets, fd0.Spec.PrismElementCluster)
-	if err != nil {
-		return nil, fmt.Errorf("failed to resolve subnet network keys for failure domain %s: %w", fd0.Name, err)
-	}
-	keys1, err := services.SubnetNetworkKeys(ctx, client, fd1.Spec.Subnets, fd1.Spec.PrismElementCluster)
-	if err != nil {
-		return nil, fmt.Errorf("failed to resolve subnet network keys for failure domain %s: %w", fd1.Name, err)
-	}
-
-	// Pair fd0's subnets against fd1's subnets by L2 key. Each fd1 subnet is
-	// consumed at most once so duplicate L2 networks pair one-to-one.
-	fd0Paired := make([]bool, len(keys0))
-	fd1Used := make([]bool, len(keys1))
-	names0 := make([]string, 0, len(keys0))
-	names1 := make([]string, 0, len(keys0))
-	for i, k0 := range keys0 {
-		for j, k1 := range keys1 {
-			if fd1Used[j] || k0 != k1 {
-				continue
-			}
-			fd0Paired[i] = true
-			fd1Used[j] = true
-			names0 = append(names0, fd0.Spec.Subnets[i].String())
-			names1 = append(names1, fd1.Spec.Subnets[j].String())
-			break
-		}
-	}
-
-	if len(names0) == 0 {
-		return nil, fmt.Errorf(
-			"vHA recovery plan requires the two failure domains to share at least one L2 network (layer, VLAN ID/VNI, CIDR): %s has %v, %s has %v",
-			fd0.Name, keys0, fd1.Name, keys1,
-		)
-	}
-
-	// Warn about any subnet that has no L2 peer on the other failure domain and is
-	// therefore dropped from the recovery plan network mapping.
-	log := ctrl.LoggerFrom(ctx)
-	warnUnpaired := func(fd *infrav1.NutanixFailureDomain, keys []string, paired []bool) {
-		for i, done := range paired {
-			if done {
-				continue
-			}
-			log.Info("Ignoring failure domain subnet with no matching L2 network on the peer failure domain; it will not be included in the vHA recovery plan network mapping",
-				"warning", true,
-				"failureDomain", fd.Name,
-				"subnet", fd.Spec.Subnets[i].DisplayString(),
-				"l2NetworkKey", keys[i])
-		}
-	}
-	warnUnpaired(fd0, keys0, fd0Paired)
-	warnUnpaired(fd1, keys1, fd1Used)
-
-	return [][]string{names0, names1}, nil
-}
-
-func findRecoveryPlanByName(rctx *nctx.VHADomainContext, name string) (*v3models.RecoveryPlanIntentResource, error) {
-	resp, err := rctx.NutanixClient.V3.ListAllRecoveryPlans(rctx.Context, fmt.Sprintf("name==%s", name))
-	if err != nil {
-		return nil, fmt.Errorf("failed to list recovery plans: %w", err)
-	}
-
-	for _, rp := range resp.Entities {
-		if rp.Spec != nil && rp.Spec.Name != nil && *rp.Spec.Name == name {
-			return rp, nil
-		}
-	}
-	return nil, nil
 }
