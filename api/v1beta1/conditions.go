@@ -149,6 +149,10 @@ const (
 	// are missing or could not be validated in Prism Central.
 	VHADomainPCResourcesValidationFailedReason = "VHADomainPCResourcesValidationFailed"
 
+	// VHADomainProtectionPolicyCreateFailedReason indicates that Prism protection-policy Create
+	// failed (terminally, or after exhausting sticky create retries).
+	VHADomainProtectionPolicyCreateFailedReason = "VHADomainProtectionPolicyCreateFailed"
+
 	// VHADomainSafeForDeletionCondition indicates whether the NutanixVirtualHADomain object is safe
 	// for deletion, ie., its owning Cluster/NutanixCluster are in deletion and its PC resources are cleaned up.
 	VHADomainSafeForDeletionCondition = "VHADomainSafeForDeletion"

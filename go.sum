@@ -308,8 +308,8 @@ github.com/monochromegane/go-gitignore v0.0.0-20200626010858-205db1a8cc00 h1:n6/
 github.com/monochromegane/go-gitignore v0.0.0-20200626010858-205db1a8cc00/go.mod h1:Pm3mSP3c5uWn86xMLZ5Sa7JB9GsEZySvHYXCTK4E9q4=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
-github.com/nutanix-cloud-native/prism-go-client v0.8.5 h1:Jfj6wGtVmE1hLD+lsCaCME6P0TkihSFAob4WXAfWAhg=
-github.com/nutanix-cloud-native/prism-go-client v0.8.5/go.mod h1:5ZIqm0agA5So+sSCnMH9W++3ruRGD+C1+3qdGuxuERM=
+github.com/nutanix-cloud-native/prism-go-client v0.8.8 h1:qrWuAMT6hLOD2AmB+PAlBXxyYDfJk6LCiQkoXJLzU7A=
+github.com/nutanix-cloud-native/prism-go-client v0.8.8/go.mod h1:5ZIqm0agA5So+sSCnMH9W++3ruRGD+C1+3qdGuxuERM=
 github.com/nutanix/ntnx-api-golang-clients/clustermgmt-go-client/v4 v4.3.1 h1:lsg/UzYtGU5dJE7OxHXMnIKJLN9LIOtgnZH6tsYIY5Q=
 github.com/nutanix/ntnx-api-golang-clients/clustermgmt-go-client/v4 v4.3.1/go.mod h1:0YgJ2R23u7mU9TtVpMZEPKZSFDHXvLRk7W2qMuCwweI=
 github.com/nutanix/ntnx-api-golang-clients/datapolicies-go-client/v4 v4.3.1 h1:Fp6TvDcpTlrzWCSkiW41qKZG4T2e83tlF7+xj3oQ0aw=
