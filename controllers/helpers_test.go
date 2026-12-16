@@ -47,7 +47,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
 	capiv1beta2 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util"
@@ -2630,4 +2632,18 @@ func TestGetPrismCentralConvergedV4ClientForCluster_EdgeCases(t *testing.T) {
 		_, err := getPrismCentralConvergedV4ClientForCluster(ctx, cluster, secretInformer, mapInformer)
 		assert.Error(t, err)
 	})
+}
+
+func TestReferentFetchError(t *testing.T) {
+	notFound := apierrors.NewNotFound(schema.GroupResource{Group: infrav1.GroupVersion.Group, Resource: "nutanixfailuredomains"}, "missing")
+	err := referentFetchError(`failed to fetch NutanixFailureDomain object by name "missing"`, notFound)
+	assert.True(t, services.IsTerminalError(err))
+	assert.False(t, isRetryableAPIError(err))
+	assert.Contains(t, err.Error(), "missing")
+
+	transient := fmt.Errorf("apiserver timeout")
+	err = referentFetchError("failed to fetch NutanixFailureDomain object by name \"missing\"", transient)
+	assert.False(t, services.IsTerminalError(err))
+	assert.ErrorIs(t, err, transient)
+	assert.True(t, isRetryableAPIError(err))
 }

@@ -859,6 +859,8 @@ func TestNutanixMachineValidateDataDisks(t *testing.T) {
 			errCheck: func(g *WithT, err error) {
 				g.Expect(err).To(HaveOccurred())
 				g.Expect(err.Error()).To(ContainSubstring("index '10' is already in use"))
+				g.Expect(services.IsTerminalError(err)).To(BeTrue())
+				g.Expect(isRetryableAPIError(err)).To(BeFalse())
 			},
 		},
 	}
@@ -4707,6 +4709,7 @@ func TestNutanixMachineReconciler_powerOnVM_classifiesFailedSubtasks(t *testing.
 		mockConvergedClient := NewMockConvergedClient(ctrl)
 		op := mockconverged.NewMockOperation[vmmModels.Vm](ctrl)
 		op.EXPECT().UUID().Return(powerOnTask).AnyTimes()
+		op.EXPECT().Status().Return(converged.TaskStatusFailed).AnyTimes()
 		op.EXPECT().Wait(ctx).Return(nil, &converged.TaskFailedError{
 			TaskUUID: powerOnTask,
 			Messages: []converged.PrismMessage{{Code: "VMM-10011", Message: "power on failed"}},
@@ -5998,6 +6001,7 @@ func TestNutanixMachineReconciler_gpuTakenAfterList(t *testing.T) {
 	powerOnPCIeShortage := func(ctrl *gomock.Controller, mockConvergedClient *MockConvergedClientWrapper) {
 		op := mockconverged.NewMockOperation[vmmModels.Vm](ctrl)
 		op.EXPECT().UUID().Return("power-on-task").AnyTimes()
+		op.EXPECT().Status().Return(converged.TaskStatusFailed).AnyTimes()
 		op.EXPECT().Wait(ctx).Return(nil, &converged.TaskFailedError{
 			TaskUUID: "power-on-task",
 			Messages: []converged.PrismMessage{{

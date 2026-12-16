@@ -145,7 +145,7 @@ func GetSubnet(ctx context.Context, client *v4Converged.Client, peUUID string, s
 			case 1:
 				return &foundSubnets[0], nil
 			default:
-				return nil, fmt.Errorf("more than one subnet found with name %s", *subnetName)
+				return nil, NewTerminalError(fmt.Sprintf("more than one subnet found with name %s", *subnetName))
 			}
 		}
 
@@ -176,14 +176,14 @@ func GetSubnet(ctx context.Context, client *v4Converged.Client, peUUID string, s
 		case len(owned) == 1:
 			return &owned[0], nil
 		case len(owned) > 1:
-			return nil, fmt.Errorf(
-				"more than one subnet found with name %s owned by project %s", *subnetName, *project.Name)
+			return nil, NewTerminalError(fmt.Sprintf(
+				"more than one subnet found with name %s owned by project %s", *subnetName, *project.Name))
 		case len(shared) == 1:
 			return &shared[0], nil
 		case len(shared) > 1:
-			return nil, fmt.Errorf(
+			return nil, NewTerminalError(fmt.Sprintf(
 				"more than one subnet found with name %s shared with project %s and none owned by it",
-				*subnetName, *project.Name)
+				*subnetName, *project.Name))
 		default:
 			return nil, &terminalError{message: fmt.Sprintf(
 				"failed to retrieve subnet by name %s in project %s", *subnetName, *project.Name)}
@@ -200,7 +200,7 @@ func GetSubnetUUID(ctx context.Context, client *v4Converged.Client, peUUID strin
 	}
 	foundSubnetUUID := ptr.Deref(subnet.ExtId, "")
 	if foundSubnetUUID == "" {
-		return "", fmt.Errorf("failed to retrieve subnet by name or uuid. Verify input parameters")
+		return "", NewTerminalError("failed to retrieve subnet by name or uuid. Verify input parameters")
 	}
 	return foundSubnetUUID, nil
 }

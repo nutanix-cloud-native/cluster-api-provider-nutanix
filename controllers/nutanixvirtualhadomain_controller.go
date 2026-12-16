@@ -44,6 +44,7 @@ import (
 	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
 	nutanixclient "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/client"
 	nctx "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/context"
+	capxmetrics "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/metrics"
 	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/services"
 	"github.com/nutanix-cloud-native/prism-go-client/converged"
 	v4Converged "github.com/nutanix-cloud-native/prism-go-client/converged/v4"
@@ -188,11 +189,13 @@ func (r *NutanixVirtualHADomainReconciler) Reconcile(ctx context.Context, req ct
 	v3Client, err := getPrismCentralClientForCluster(ctx, ntnxCluster, r.SecretInformer, r.ConfigMapInformer)
 	if err != nil {
 		log.Error(err, "error occurred while fetching prism central client")
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpPCClientInit, err, false)
 		return reconcile.Result{}, err
 	}
 	convergedClient, err := getPrismCentralConvergedV4ClientForCluster(ctx, ntnxCluster, r.SecretInformer, r.ConfigMapInformer)
 	if err != nil {
 		log.Error(err, "error occurred while fetching prism central converged client")
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpPCClientInit, err, false)
 		return reconcile.Result{}, err
 	}
 	rctx := &nctx.VHADomainContext{
@@ -400,6 +403,7 @@ func (r *NutanixVirtualHADomainReconciler) ensureVHADomainPCResources(
 	// fails reconciliation even after the vHA domain has been marked ready.
 	subnetNames, err := services.PairVHADomainSubnetsByL2(rctx.Context, rctx.ConvergedClient, failureDomains)
 	if err != nil {
+		noteVHA(capxmetrics.OpSubnetPE, err)
 		return err
 	}
 
@@ -419,7 +423,9 @@ func (r *NutanixVirtualHADomainReconciler) ensureVHADomainPCResources(
 		peUUID, err := services.GetPEUUID(rctx.Context, rctx.ConvergedClient, nil,
 			fd.Spec.PrismElementCluster.Name, fd.Spec.PrismElementCluster.UUID)
 		if err != nil {
-			return fmt.Errorf("failed to get PE UUID for failure domain %s: %w", fd.Name, err)
+			err = fmt.Errorf("failed to get PE UUID for failure domain %s: %w", fd.Name, err)
+			noteVHA(capxmetrics.OpSubnetPE, err)
+			return err
 		}
 		peUUIDs[i] = peUUID
 		peNames[i] = fd.Spec.PrismElementCluster.String()
@@ -427,7 +433,9 @@ func (r *NutanixVirtualHADomainReconciler) ensureVHADomainPCResources(
 
 	azURL, err := services.GetDomainManagerExtId(rctx.Context, rctx.ConvergedClient)
 	if err != nil {
-		return fmt.Errorf("failed to get local availability zone URL: %w", err)
+		err = fmt.Errorf("failed to get local availability zone URL: %w", err)
+		noteVHA(capxmetrics.OpRecoveryPlan, err)
+		return err
 	}
 
 	// Determine the movement groups to reconcile. User-provided group names are
@@ -547,6 +555,7 @@ func (r *NutanixVirtualHADomainReconciler) validateVHADomainPCResources(
 
 	if pp := rctx.VHADomain.Spec.ProtectionPolicy; pp != nil {
 		if err := r.validateProtectionPolicyExists(rctx, pp); err != nil {
+			capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy, err, false)
 			validationErrors = append(validationErrors, err)
 		}
 	}
@@ -563,6 +572,7 @@ func (r *NutanixVirtualHADomainReconciler) validateVHADomainPCResources(
 				continue
 			}
 			if err := r.validateRecoveryPlanExists(rctx, &crp.RecoveryPlan, groupName, idx); err != nil {
+				capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, err, false)
 				validationErrors = append(validationErrors, err)
 			}
 		}
@@ -684,14 +694,18 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainGroupCategories(
 	for i := range failureDomains {
 		categoryVal, err := vhaCategoryValue(rctx.VHADomain.Name, group, i)
 		if err != nil {
-			return nil, fmt.Errorf("movementGroup %s: %w", group, err)
+			err = fmt.Errorf("movementGroup %s: %w", group, err)
+			noteVHA(capxmetrics.OpCategory, err)
+			return nil, err
 		}
 		ci := infrav1.NutanixCategoryIdentifier{
 			Key:   VHADomainDefaultCategoryKey,
 			Value: categoryVal,
 		}
 		if _, err := getOrCreateCategory(rctx.Context, rctx.ConvergedClient, &ci); err != nil {
-			return nil, fmt.Errorf("movementGroup %s: failed to get or create category %s/%s: %w", group, ci.Key, ci.Value, err)
+			err = fmt.Errorf("movementGroup %s: failed to get or create category %s/%s: %w", group, ci.Key, ci.Value, err)
+			noteVHA(capxmetrics.OpCategory, err)
+			return nil, err
 		}
 		categories = append(categories, ci)
 		log.V(1).Info("Ensured vHA category", "group", group, "key", ci.Key, "value", ci.Value)
@@ -777,15 +791,21 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainProtectionPolicy(
 
 	existing, err := services.FindProtectionPolicyByName(rctx.Context, rctx.ConvergedClient, ppName)
 	if err != nil {
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy, err, false)
 		return nil, err
 	}
 	if existing != nil && existing.ExtId != nil {
 		log.Info("Protection policy already exists", "name", ppName, "uuid", *existing.ExtId)
+		// Ensure succeeded against a policy CAPX already created. This is not
+		// existing_vm / already_absent; those reasons are reserved for machines.
+		capxmetrics.Default().RecordSuccess(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy)
 		return adoptProtectionPolicyIdentity(r.Client, rctx, *existing.ExtId)
 	}
 
 	if len(peUUIDs) != 2 {
-		return nil, fmt.Errorf("expected exactly 2 prism elements for the metro to create protection policy, got %d", len(peUUIDs))
+		err := fmt.Errorf("expected exactly 2 prism elements for the metro to create protection policy, got %d", len(peUUIDs))
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy, err, false)
+		return nil, err
 	}
 
 	if err := errIfProtectionPolicyCreateBackoffActive(rctx); err != nil {
@@ -805,7 +825,9 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainProtectionPolicy(
 
 	pcExtId, err := services.GetDomainManagerExtId(rctx.Context, rctx.ConvergedClient)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get Prism Central ExtId: %w", err)
+		err = fmt.Errorf("failed to get Prism Central ExtId: %w", err)
+		noteVHA(capxmetrics.OpProtectionPolicy, err)
+		return nil, err
 	}
 
 	categoryExtIds := make([]string, 0, len(categories))
@@ -815,10 +837,14 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainProtectionPolicy(
 			Value: c.Value,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("failed to get category ExtId for %s/%s: %w", c.Key, c.Value, err)
+			err = fmt.Errorf("failed to get category ExtId for %s/%s: %w", c.Key, c.Value, err)
+			noteVHA(capxmetrics.OpProtectionPolicy, err)
+			return nil, err
 		}
 		if cat.ExtId == nil {
-			return nil, fmt.Errorf("category %s/%s has no ExtId", c.Key, c.Value)
+			err = fmt.Errorf("category %s/%s has no ExtId", c.Key, c.Value)
+			noteVHA(capxmetrics.OpProtectionPolicy, err)
+			return nil, err
 		}
 		categoryExtIds = append(categoryExtIds, *cat.ExtId)
 	}
@@ -831,7 +857,9 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainProtectionPolicy(
 		categoryExtIds,
 	)
 	if err != nil {
-		return nil, err
+		createErr := fmt.Errorf("failed to build protection policy %s: %w", ppName, err)
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy, createErr, false)
+		return nil, createErr
 	}
 
 	createCtx := v4Converged.WithRequestID(rctx.Context, requestID)
@@ -840,10 +868,13 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainProtectionPolicy(
 		return r.handleFailedProtectionPolicyCreate(rctx, ppName, err)
 	}
 	if resp == nil || resp.ExtId == nil {
-		return nil, fmt.Errorf("protection policy %s created but response missing ExtId", ppName)
+		createErr := fmt.Errorf("protection policy %s created but response missing ExtId", ppName)
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy, createErr, false)
+		return nil, createErr
 	}
 
 	log.Info("Created protection policy", "name", ppName, "uuid", *resp.ExtId)
+	capxmetrics.Default().RecordSuccess(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy)
 	return adoptProtectionPolicyIdentity(r.Client, rctx, *resp.ExtId)
 }
 
@@ -869,16 +900,21 @@ func (r *NutanixVirtualHADomainReconciler) handleFailedProtectionPolicyCreate(
 
 	adopted, adoptErr := services.FindProtectionPolicyByName(rctx.Context, rctx.ConvergedClient, ppName)
 	if adoptErr != nil {
-		return nil, fmt.Errorf("failed to create protection policy %s: %w (re-find also failed: %v)", ppName, createErr, adoptErr)
+		err := fmt.Errorf("failed to create protection policy %s: %w (re-find also failed: %v)", ppName, createErr, adoptErr)
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy, err, false)
+		return nil, err
 	}
 	if adopted != nil && adopted.ExtId != nil {
 		log.Info("Adopting protection policy found after Create error",
 			"name", ppName, "uuid", *adopted.ExtId, "createError", createErr)
+		capxmetrics.Default().RecordSuccess(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy)
 		return adoptProtectionPolicyIdentity(r.Client, rctx, *adopted.ExtId)
 	}
 
 	if converged.IsUnauthenticated(createErr) || converged.IsUnauthorized(createErr) {
-		return nil, fmt.Errorf("failed to create protection policy %s: %w", ppName, createErr)
+		err := fmt.Errorf("failed to create protection policy %s: %w", ppName, createErr)
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy, err, false)
+		return nil, err
 	}
 	if converged.IsNotFound(createErr) {
 		return nil, r.recoverStickyFailedProtectionPolicyCreate(rctx, createErr)
@@ -888,7 +924,9 @@ func (r *NutanixVirtualHADomainReconciler) handleFailedProtectionPolicyCreate(
 	case services.ClassTerminal:
 		return nil, r.failTerminalProtectionPolicyCreate(rctx, createErr)
 	case services.ClassAccepted:
-		return nil, fmt.Errorf("failed to create protection policy %s: %w", ppName, createErr)
+		err := fmt.Errorf("failed to create protection policy %s: %w", ppName, createErr)
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy, err, false)
+		return nil, err
 	}
 
 	if isPrismTaskFailed(createErr) {
@@ -896,7 +934,9 @@ func (r *NutanixVirtualHADomainReconciler) handleFailedProtectionPolicyCreate(
 	}
 
 	// Keep the request-id so a later reconcile replays the same Prism create.
-	return nil, fmt.Errorf("failed to create protection policy %s: %w", ppName, createErr)
+	err := fmt.Errorf("failed to create protection policy %s: %w", ppName, createErr)
+	capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy, err, false)
+	return nil, err
 }
 
 // protectionPolicyCreateFailureCount returns the persisted count of confirmed
@@ -921,8 +961,9 @@ func (r *NutanixVirtualHADomainReconciler) failTerminalProtectionPolicyCreate(
 	rctx *nctx.VHADomainContext,
 	createErr error,
 ) error {
-	return r.failProtectionPolicyCreate(rctx, maxFailedProtectionPolicyCreateAttempts,
-		fmt.Errorf("prism protection policy create failed with a non-retryable error; not retrying: %w", createErr))
+	err := fmt.Errorf("prism protection policy create failed with a non-retryable error; not retrying: %w", createErr)
+	capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy, err, true)
+	return r.failProtectionPolicyCreate(rctx, maxFailedProtectionPolicyCreateAttempts, err)
 }
 
 // failProtectionPolicyCreate pins the failure count, clears the request-id and
@@ -961,8 +1002,9 @@ func (r *NutanixVirtualHADomainReconciler) recoverStickyFailedProtectionPolicyCr
 	log := ctrl.LoggerFrom(rctx.Context)
 	failureCount := protectionPolicyCreateFailureCount(rctx.VHADomain) + 1
 	if failureCount >= maxFailedProtectionPolicyCreateAttempts {
-		return r.failProtectionPolicyCreate(rctx, failureCount,
-			fmt.Errorf("prism protection policy create failed %d times; not retrying: %w", failureCount, createErr))
+		err := fmt.Errorf("prism protection policy create failed %d times; not retrying: %w", failureCount, createErr)
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy, err, true)
+		return r.failProtectionPolicyCreate(rctx, failureCount, err)
 	}
 
 	retryAt := nowFunc().Add(failedProtectionPolicyCreateRetryAfter)
@@ -982,6 +1024,7 @@ func (r *NutanixVirtualHADomainReconciler) recoverStickyFailedProtectionPolicyCr
 		"maxAttempts", maxFailedProtectionPolicyCreateAttempts,
 		"retryAfter", failedProtectionPolicyCreateRetryAfter.String(),
 		"retryAt", retryAt.UTC().Format(time.RFC3339))
+	capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy, createErr, false)
 	return &delayedReconcileError{after: failedProtectionPolicyCreateRetryAfter, err: createErr}
 }
 
@@ -1002,17 +1045,21 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainRecoveryPlan(
 	log := ctrl.LoggerFrom(rctx.Context)
 
 	if len(peUUIDs) != 2 || len(peNames) != 2 {
-		return nil, fmt.Errorf("expected exactly 2 prism elements for the metro to create recovery plan, got %d", len(peUUIDs))
+		err := fmt.Errorf("expected exactly 2 prism elements for the metro to create recovery plan, got %d", len(peUUIDs))
+		noteVHA(capxmetrics.OpRecoveryPlan, err)
+		return nil, err
 	}
 
 	rpName := vhaRecoveryPlanName(rctx.VHADomain.Name, group, primaryIndex)
 
 	existing, err := services.FindRecoveryPlanByName(rctx.Context, rctx.NutanixClient.V3, rpName)
 	if err != nil {
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, err, false)
 		return nil, err
 	}
 	if existing != nil && existing.Metadata != nil && existing.Metadata.UUID != "" {
 		log.Info("Recovery plan already exists", "name", rpName, "uuid", existing.Metadata.UUID)
+		capxmetrics.Default().RecordSuccess(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan)
 		return &infrav1.NutanixResourceIdentifier{
 			Type: infrav1.NutanixIdentifierUUID,
 			UUID: ptr.To(existing.Metadata.UUID),
@@ -1021,6 +1068,7 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainRecoveryPlan(
 
 	categoryVal, err := vhaCategoryValue(rctx.VHADomain.Name, group, primaryIndex)
 	if err != nil {
+		noteVHA(capxmetrics.OpRecoveryPlan, err)
 		return nil, err
 	}
 
@@ -1038,28 +1086,42 @@ func (r *NutanixVirtualHADomainReconciler) getOrCreateVHADomainRecoveryPlan(
 
 	resp, err := rctx.NutanixClient.V3.CreateRecoveryPlan(rctx.Context, rpInput)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create recovery plan %s: %w", rpName, err)
+		createErr := fmt.Errorf("failed to create recovery plan %s: %w", rpName, err)
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, createErr, false)
+		return nil, createErr
 	}
 	if resp == nil || resp.Metadata == nil || resp.Metadata.UUID == "" {
-		return nil, fmt.Errorf("recovery plan %s created but response missing UUID", rpName)
+		createErr := fmt.Errorf("recovery plan %s created but response missing UUID", rpName)
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, createErr, false)
+		return nil, createErr
 	}
 
 	rpUUID := resp.Metadata.UUID
 	log.Info("Created recovery plan, waiting for task to complete", "name", rpName, "uuid", rpUUID)
 
 	if resp.Status == nil || resp.Status.ExecutionContext == nil || resp.Status.ExecutionContext.TaskUUID == nil {
-		return nil, fmt.Errorf("recovery plan %s created but response missing task UUID", rpName)
+		createErr := fmt.Errorf("recovery plan %s created but response missing task UUID", rpName)
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, createErr, false)
+		return nil, createErr
 	}
 
 	taskUUID, ok := resp.Status.ExecutionContext.TaskUUID.(string)
 	if !ok {
-		return nil, fmt.Errorf("recovery plan %s: task UUID is not a string", rpName)
+		createErr := fmt.Errorf("recovery plan %s: task UUID is not a string", rpName)
+		capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, createErr, false)
+		return nil, createErr
 	}
 	log.Info("Waiting for recovery plan creation task", "name", rpName, "taskUUID", taskUUID)
+	// v3 Wait does not return the Prism task struct, so duration is wall clock.
+	waitStarted := time.Now()
 	if err := nutanixclient.WaitForTaskToSucceed(rctx.Context, rctx.NutanixClient, taskUUID); err != nil {
 		err = enrichTaskErrorWithFailedSubtasks(rctx.Context, rctx.ConvergedClient, taskUUID, err)
-		return nil, fmt.Errorf("recovery plan %s creation task failed: %w", rpName, err)
+		taskErr := fmt.Errorf("recovery plan %s creation task failed: %w", rpName, err)
+		recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, time.Since(waitStarted), taskErr)
+		return nil, taskErr
 	}
+	recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, time.Since(waitStarted), nil)
+	capxmetrics.Default().RecordSuccess(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan)
 
 	log.Info("Recovery plan created successfully", "name", rpName, "uuid", rpUUID)
 	return &infrav1.NutanixResourceIdentifier{
@@ -1104,9 +1166,12 @@ func (r *NutanixVirtualHADomainReconciler) deleteVHADomainRecoveryPlans(rctx *nc
 			resp, err := rctx.NutanixClient.V3.DeleteRecoveryPlan(rctx.Context, rpUUID)
 			if err != nil {
 				if !strings.Contains(fmt.Sprint(err), "ENTITY_NOT_FOUND") {
-					return fmt.Errorf("failed to delete recovery plan %s: %w", rp.DisplayString(), err)
+					deleteErr := fmt.Errorf("failed to delete recovery plan %s: %w", rp.DisplayString(), err)
+					capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, deleteErr, false)
+					return deleteErr
 				}
 				log.V(1).Info("Recovery plan already deleted", "identifier", rp.DisplayString())
+				capxmetrics.Default().RecordIdempotent(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, capxmetrics.ReasonAlreadyAbsent)
 				continue
 			}
 
@@ -1119,11 +1184,16 @@ func (r *NutanixVirtualHADomainReconciler) deleteVHADomainRecoveryPlans(rctx *nc
 				taskUUID, ok := resp.Status.ExecutionContext.TaskUUID.(string)
 				if ok && taskUUID != "" {
 					log.V(1).Info("Waiting for recovery plan deletion task", "identifier", rp.DisplayString(), "taskUUID", taskUUID)
+					waitStarted := time.Now()
 					if err := nutanixclient.WaitForTaskToSucceed(rctx.Context, rctx.NutanixClient, taskUUID); err != nil {
-						return fmt.Errorf("recovery plan %s deletion task failed: %w", rp.DisplayString(), err)
+						deleteErr := fmt.Errorf("recovery plan %s deletion task failed: %w", rp.DisplayString(), err)
+						recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, time.Since(waitStarted), deleteErr)
+						return deleteErr
 					}
+					recordV3TaskWait(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan, time.Since(waitStarted), nil)
 				}
 			}
+			capxmetrics.Default().RecordSuccess(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpRecoveryPlan)
 		}
 	}
 	return nil
@@ -1149,10 +1219,15 @@ func (r *NutanixVirtualHADomainReconciler) deleteVHADomainProtectionPolicy(rctx 
 	log.Info("Deleting protection policy", "name", ppName, "uuid", ppUUID)
 	if err := rctx.ConvergedClient.DataPolicies.ProtectionPolicies.Delete(rctx.Context, ppUUID); err != nil {
 		if !converged.IsNotFound(err) {
-			return fmt.Errorf("failed to delete protection policy %s (uuid=%s): %w", ppName, ppUUID, err)
+			deleteErr := fmt.Errorf("failed to delete protection policy %s (uuid=%s): %w", ppName, ppUUID, err)
+			capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy, deleteErr, false)
+			return deleteErr
 		}
 		log.V(1).Info("Protection policy already deleted", "name", ppName, "uuid", ppUUID)
+		capxmetrics.Default().RecordIdempotent(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy, capxmetrics.ReasonAlreadyAbsent)
+		return nil
 	}
+	capxmetrics.Default().RecordSuccess(capxmetrics.ResourceNutanixVirtualHADomain, capxmetrics.OpProtectionPolicy)
 	return nil
 }
 
@@ -1204,8 +1279,17 @@ func (r *NutanixVirtualHADomainReconciler) deleteVHADomainCategories(rctx *nctx.
 	if len(categoryIdentifiers) > 0 {
 		log.Info("Deleting vHA domain categories", "count", len(categoryIdentifiers))
 		if err := deleteCategoryKeyValues(rctx.Context, rctx.ConvergedClient, categoryIdentifiers); err != nil {
-			return fmt.Errorf("failed to delete vHA domain categories: %w", err)
+			err = fmt.Errorf("failed to delete vHA domain categories: %w", err)
+			noteVHA(capxmetrics.OpCategory, err)
+			return err
 		}
 	}
 	return nil
+}
+
+func noteVHA(operation string, err error) {
+	if err == nil {
+		return
+	}
+	capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixVirtualHADomain, operation, err, false)
 }
