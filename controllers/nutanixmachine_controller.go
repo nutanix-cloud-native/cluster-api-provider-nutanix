@@ -3617,7 +3617,7 @@ func (r *NutanixMachineReconciler) buildDeployNicsFromProfile(
 	profileNics := vmProfile.VmConfiguration.Nics
 	subnetCapable := 0
 	for _, nic := range profileNics {
-		if !profileNicIsSriov(nic) {
+		if profileNicTakesSubnet(nic) {
 			subnetCapable++
 		}
 	}
@@ -3661,8 +3661,8 @@ func (r *NutanixMachineReconciler) buildDeployNicsFromProfile(
 	nics := make([]vmmconfig.VmProfileDeployVmNic, 0, len(profileNics))
 	for idx, profileNic := range profileNics {
 		subnetUUID, hasSubnet := subnetByProfileNic[idx]
-		if !hasSubnet && profileNicIsVirtio(profileNic) {
-			// More virtio NICs than machine subnets: leave the extra profile NICs out.
+		if !hasSubnet && profileNicIsVirtualEthernet(profileNic) {
+			// More virtual-Ethernet NICs than machine subnets: leave the extra profile NICs out.
 			continue
 		}
 
@@ -3700,38 +3700,51 @@ func profileNicIsDpOffload(nic vmmconfig.VmProfileNic) bool {
 	return isDpOffload
 }
 
-// profileNicIsSriov reports whether the VM profile NIC is SR-IOV.
-// Those NICs typically have no L2 subnet on VmProfileDeployVmNic.
-// The SDK does not expose a typed SR-IOV backing (unlike VmProfileDpOffloadNicBackingInfo),
-// so this matches the discriminator / $objectType used by Prism (VmProfileSriovNicBackingInfo).
-func profileNicIsSriov(nic vmmconfig.VmProfileNic) bool {
-	const sriovObject = "vmprofilesriovnicbackinginfo"
-	if strings.Contains(strings.ToLower(ptr.Deref(nic.BackingInfoItemDiscriminator_, "")), sriovObject) {
-		return true
+// profileNicBackingObjectType is the Prism backing type string for a VM-profile NIC.
+// DP-offload is a typed SDK variant. Virtual Ethernet and host-backed NICs (SR-IOV,
+// PCIe passthrough) are not typed in this SDK version, so this uses the discriminator
+// and, when GetBackingInfo returns the unknown-variant map, $objectType.
+func profileNicBackingObjectType(nic vmmconfig.VmProfileNic) string {
+	if profileNicIsDpOffload(nic) {
+		return "vmm.v4.ahv.config.VmProfileDpOffloadNicBackingInfo"
+	}
+	if d := ptr.Deref(nic.BackingInfoItemDiscriminator_, ""); d != "" {
+		return d
 	}
 	backing, ok := nic.GetBackingInfo().(map[string]interface{})
 	if !ok {
-		return false
+		return ""
 	}
 	objectType, _ := backing["$objectType"].(string)
-	return strings.Contains(strings.ToLower(objectType), sriovObject)
+	return objectType
 }
 
-// profileNicIsVirtio reports whether the VM profile NIC is a regular virtual
-// ethernet NIC (neither DP-offload nor SR-IOV).
-func profileNicIsVirtio(nic vmmconfig.VmProfileNic) bool {
-	return !profileNicIsDpOffload(nic) && !profileNicIsSriov(nic)
+// profileNicIsVirtualEthernet reports whether the VM profile NIC is a virtual
+// Ethernet NIC (model VIRTIO or E1000). Both take an L2 subnet. A missing
+// backing is not treated as virtual Ethernet: the VIRTIO default applies only
+// when the model is omitted on a virtual-Ethernet backing, not when backingInfo
+// is absent.
+func profileNicIsVirtualEthernet(nic vmmconfig.VmProfileNic) bool {
+	return strings.Contains(strings.ToLower(profileNicBackingObjectType(nic)), "virtualethernet")
+}
+
+// profileNicTakesSubnet is the allowlist of VM-profile NIC kinds that get a
+// subnet on deploy: DP-offload and recognized virtual Ethernet. SR-IOV, PCIe
+// passthrough (including ConnectX-7 InfiniBand), and unknown/missing backing
+// kinds get no subnet.
+func profileNicTakesSubnet(nic vmmconfig.VmProfileNic) bool {
+	return profileNicIsDpOffload(nic) || profileNicIsVirtualEthernet(nic)
 }
 
 // assignSubnetsToProfileNics maps machine subnets onto VM profile NIC indexes by
 // NIC class rather than list position:
-//   - virtio NICs take the machine subnets in order; extra virtio NICs get none
-//     and are left out of the deploy.
+//   - virtual-Ethernet NICs take the machine subnets in order; extra virtual-
+//     Ethernet NICs get none and are left out of the deploy.
 //   - DP-offload NICs always get a subnet, because Prism uses it as DP-offload
-//     NIC network info. Each takes the next subnet not used by a virtio NIC that
-//     is overlay or advanced VLAN, and otherwise reuses the first such subnet.
-//     Basic VLAN subnets are never assigned to a DP-offload NIC.
-//   - SR-IOV/IB NICs get no subnet.
+//     NIC network info. Each takes the next subnet not used by a virtual-
+//     Ethernet NIC that is overlay or advanced VLAN, and otherwise reuses the
+//     first such subnet. Basic VLAN subnets are never assigned to a DP-offload NIC.
+//   - Any other backing (SR-IOV, PCIe passthrough / IB, unknown) gets no subnet.
 func assignSubnetsToProfileNics(
 	profileNics []vmmconfig.VmProfileNic,
 	subnetUUIDs []string,
@@ -3742,7 +3755,7 @@ func assignSubnetsToProfileNics(
 
 	next := 0
 	for idx, nic := range profileNics {
-		if !profileNicIsVirtio(nic) || next >= len(subnetUUIDs) {
+		if !profileNicIsVirtualEthernet(nic) || next >= len(subnetUUIDs) {
 			continue
 		}
 		assigned[idx] = subnetUUIDs[next]
