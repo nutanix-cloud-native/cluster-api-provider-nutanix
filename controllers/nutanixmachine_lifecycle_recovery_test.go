@@ -62,6 +62,7 @@ type lifecycleCreateFixture struct {
 	peUUID       string
 	subnetUUID   string
 	imageUUID    string
+	profileUUID  string
 	clusterName  string
 	projectUUID  string
 	projectName  string
@@ -77,6 +78,7 @@ func newLifecycleCreateFixture() lifecycleCreateFixture {
 		peUUID:       "00056024-f4f2-a6f6-0000-00000000e7f4",
 		subnetUUID:   "b8c6d9f0-4c5e-4c5e-8c5e-4c5e4c5e4c5e",
 		imageUUID:    "c5e4c5e4-c5e4-c5e4-c5e4-c5e4c5e4c5e4",
+		profileUUID:  "a19f0e7a-4a53-4edc-8da7-9f5a48ea8a01",
 		clusterName:  "test-cluster",
 		projectUUID:  "c5e4c5e4-c5e4-c5e4-c5e4-c5e4c5e4cabc",
 		projectName:  "test-project",
@@ -106,7 +108,7 @@ func (f lifecycleCreateFixture) newMachineSpec(withProfile bool) infrav1.Nutanix
 	if withProfile {
 		spec.VMProfile = &infrav1.NutanixResourceIdentifier{
 			Type: infrav1.NutanixIdentifierUUID,
-			UUID: ptr.To("a19f0e7a-4a53-4edc-8da7-9f5a48ea8a01"),
+			UUID: ptr.To(f.profileUUID),
 		}
 	}
 	return spec
@@ -168,9 +170,9 @@ func (f lifecycleCreateFixture) setupCreatePath(
 		Data:       map[string][]byte{"value": []byte("#!/bin/bash\necho 'bootstrap'")},
 	}
 	scheme := runtime.NewScheme()
-	_ = infrav1.AddToScheme(scheme)
-	_ = capiv1beta2.AddToScheme(scheme)
-	_ = corev1.AddToScheme(scheme)
+	require.NoError(t, infrav1.AddToScheme(scheme))
+	require.NoError(t, capiv1beta2.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(ntnxMachine, bootstrapSecret).
@@ -600,19 +602,19 @@ func TestNutanixMachineReconciler_getOrCreateVM_createFailureAndRecovery(t *test
 		require.NoError(t, fakeClient.Get(f.ctx, client.ObjectKeyFromObject(ntnxMachine), persisted))
 		assert.Equal(t, secondRequestID, persisted.Annotations[VMCreationRequestIDAnnotation])
 		assert.Empty(t, persisted.Annotations[VMCreateRetryAfterAnnotation])
+		assert.Empty(t, persisted.Annotations[VMCreateFailureCountAnnotation])
 	})
 }
 
 func TestNutanixMachineReconciler_getOrCreateVM_vmProfileDeploy(t *testing.T) {
 	f := newLifecycleCreateFixture()
-	profileUUID := "a19f0e7a-4a53-4edc-8da7-9f5a48ea8a01"
 
 	expectProfileGet := func(mock *MockConvergedClientWrapper) {
 		profile := vmmModels.NewVmProfile()
-		profile.ExtId = ptr.To(profileUUID)
+		profile.ExtId = ptr.To(f.profileUUID)
 		profile.ProjectExtId = ptr.To(f.projectUUID)
 		profile.VmConfiguration = vmmModels.NewVmProfileVmConfiguration()
-		mock.MockVMProfiles.EXPECT().Get(f.ctx, profileUUID).Return(profile, nil)
+		mock.MockVMProfiles.EXPECT().Get(f.ctx, f.profileUUID).Return(profile, nil)
 	}
 
 	t.Run("happy path deploys with request ID and sets VmUUID", func(t *testing.T) {
@@ -644,7 +646,7 @@ func TestNutanixMachineReconciler_getOrCreateVM_vmProfileDeploy(t *testing.T) {
 		recorder := &requestIDRecorder{}
 		mockConvergedClient.MockVMs.EXPECT().List(f.ctx, gomock.Any()).Return([]vmmModels.Vm{}, nil)
 		mockConvergedClient.MockVMProfiles.EXPECT().
-			DeployVmWithVmProfile(gomock.Any(), profileUUID, gomock.Any()).
+			DeployVmWithVmProfile(gomock.Any(), f.profileUUID, gomock.Any()).
 			DoAndReturn(recorder.deploy(mockOp, nil)).Times(1)
 
 		vm, err := f.runGetOrCreateVM(reconciler, rctx)
@@ -675,7 +677,7 @@ func TestNutanixMachineReconciler_getOrCreateVM_vmProfileDeploy(t *testing.T) {
 		recorder := &requestIDRecorder{}
 		mockConvergedClient.MockVMs.EXPECT().List(f.ctx, gomock.Any()).Return([]vmmModels.Vm{}, nil).Times(2)
 		mockConvergedClient.MockVMProfiles.EXPECT().
-			DeployVmWithVmProfile(gomock.Any(), profileUUID, gomock.Any()).
+			DeployVmWithVmProfile(gomock.Any(), f.profileUUID, gomock.Any()).
 			DoAndReturn(recorder.deploy(nil, errors.New("connection reset"))).Times(2)
 
 		vm, err := f.runGetOrCreateVM(reconciler, rctx)
@@ -720,7 +722,7 @@ func TestNutanixMachineReconciler_getOrCreateVM_vmProfileDeploy(t *testing.T) {
 		recorder := &requestIDRecorder{}
 		mockConvergedClient.MockVMs.EXPECT().List(f.ctx, gomock.Any()).Return([]vmmModels.Vm{}, nil)
 		mockConvergedClient.MockVMProfiles.EXPECT().
-			DeployVmWithVmProfile(gomock.Any(), profileUUID, gomock.Any()).
+			DeployVmWithVmProfile(gomock.Any(), f.profileUUID, gomock.Any()).
 			DoAndReturn(recorder.deploy(mockOp, nil)).Times(1)
 		mockConvergedClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{}, nil).AnyTimes()
 
@@ -753,17 +755,19 @@ func TestNutanixMachineReconciler_getOrCreateVM_vmProfileDeploy(t *testing.T) {
 		mockConvergedClient, rctx, reconciler, _ := f.setupCreatePath(t, ctrl, ntnxMachine)
 		expectProfileGet(mockConvergedClient)
 
+		recorder := &requestIDRecorder{}
 		mockConvergedClient.MockVMs.EXPECT().List(f.ctx, gomock.Any()).Return([]vmmModels.Vm{}, nil)
 		mockConvergedClient.MockVMProfiles.EXPECT().
-			DeployVmWithVmProfile(ctxWithRequestID(), profileUUID, gomock.Any()).
-			Return(nil, &converged.APIError{Kind: converged.ErrNotFound, Message: "profile deploy not found"})
+			DeployVmWithVmProfile(gomock.Any(), f.profileUUID, gomock.Any()).
+			DoAndReturn(recorder.deploy(nil, &converged.APIError{Kind: converged.ErrNotFound, Message: "profile deploy not found"}))
 
 		vm, err := f.runGetOrCreateVM(reconciler, rctx)
 		require.Error(t, err)
 		assert.Nil(t, vm)
 		require.NotNil(t, rctx.NutanixMachine.Status.FailureReason)
 		assert.Equal(t, createErrorFailureReason, *rctx.NutanixMachine.Status.FailureReason)
-		assert.NotEmpty(t, rctx.NutanixMachine.Annotations[VMCreationRequestIDAnnotation])
+		require.Len(t, recorder.ids, 1)
+		assert.Equal(t, recorder.ids[0], rctx.NutanixMachine.Annotations[VMCreationRequestIDAnnotation])
 	})
 }
 
@@ -787,101 +791,136 @@ func TestNutanixMachineReconciler_ReconcileDelete_lifecycleRecovery(t *testing.T
 		}
 	}
 
-	t.Run("restart mid-delete with QUEUED task keeps annotation and does not DeleteAsync", func(t *testing.T) {
+	newDeleteFakeClient := func(t *testing.T, ntnxMachine *infrav1.NutanixMachine) client.Client {
+		t.Helper()
+		scheme := runtime.NewScheme()
+		require.NoError(t, infrav1.AddToScheme(scheme))
+		require.NoError(t, capiv1beta2.AddToScheme(scheme))
+		return fake.NewClientBuilder().WithScheme(scheme).WithObjects(ntnxMachine.DeepCopy()).Build()
+	}
+
+	// reloadDeleteContext returns what a restarted controller sees: the persisted
+	// NutanixMachine plus fresh Prism mocks that fail the test on any DeleteAsync.
+	reloadDeleteContext := func(t *testing.T, ctrl *gomock.Controller, c client.Client, key client.ObjectKey) (*MockConvergedClientWrapper, *nctx.MachineContext, *NutanixMachineReconciler) {
+		t.Helper()
+		persisted := &infrav1.NutanixMachine{}
+		require.NoError(t, c.Get(context.Background(), key, persisted))
+
+		mockConvergedClient := NewMockConvergedClient(ctrl)
+		mockConvergedClient.MockVMs.EXPECT().DeleteAsync(gomock.Any(), gomock.Any()).Times(0)
+
+		rctx := &nctx.MachineContext{
+			Context:         context.Background(),
+			Machine:         &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: vmName}},
+			NutanixMachine:  persisted,
+			NutanixCluster:  &infrav1.NutanixCluster{ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"}},
+			ConvergedClient: mockConvergedClient.Client,
+		}
+		return mockConvergedClient, rctx, &NutanixMachineReconciler{Client: c}
+	}
+
+	t.Run("persisted QUEUED delete-task annotation survives restart without DeleteAsync", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
 		ntnxMachine := newDeleteMachine(map[string]string{VMDeletionTaskIDAnnotation: taskUUID})
-		mockConvergedClient := NewMockConvergedClient(ctrl)
+		fakeClient := newDeleteFakeClient(t, ntnxMachine)
+		key := client.ObjectKeyFromObject(ntnxMachine)
+
+		mockConvergedClient, rctx, reconciler := reloadDeleteContext(t, ctrl, fakeClient, key)
 		mockConvergedClient.MockTasks.EXPECT().Get(gomock.Any(), taskUUID).Return(&prismModels.Task{
 			ExtId:  ptr.To(taskUUID),
 			Status: ptr.To(prismModels.TASKSTATUS_QUEUED),
 		}, nil)
 
-		rctx := &nctx.MachineContext{
-			Context:         context.Background(),
-			Machine:         &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: vmName}},
-			NutanixMachine:  ntnxMachine,
-			NutanixCluster:  &infrav1.NutanixCluster{ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"}},
-			ConvergedClient: mockConvergedClient.Client,
-		}
-
-		result, err := (&NutanixMachineReconciler{}).reconcileDelete(rctx)
+		result, err := reconciler.reconcileDelete(rctx)
 		require.NoError(t, err)
 		assert.Equal(t, reconcile.Result{RequeueAfter: 5 * time.Second}, result)
-		assert.Equal(t, taskUUID, ntnxMachine.Annotations[VMDeletionTaskIDAnnotation])
-		assert.Contains(t, ntnxMachine.Finalizers, infrav1.NutanixMachineFinalizer)
+		assert.Equal(t, taskUUID, rctx.NutanixMachine.Annotations[VMDeletionTaskIDAnnotation])
+		persistAnnotations(t, fakeClient, rctx.NutanixMachine)
+
+		mockConvergedClient, rctx, reconciler = reloadDeleteContext(t, ctrl, fakeClient, key)
+		mockConvergedClient.MockTasks.EXPECT().Get(gomock.Any(), taskUUID).Return(&prismModels.Task{
+			ExtId:  ptr.To(taskUUID),
+			Status: ptr.To(prismModels.TASKSTATUS_QUEUED),
+		}, nil)
+
+		result, err = reconciler.reconcileDelete(rctx)
+		require.NoError(t, err)
+		assert.Equal(t, reconcile.Result{RequeueAfter: 5 * time.Second}, result)
+		assert.Equal(t, taskUUID, rctx.NutanixMachine.Annotations[VMDeletionTaskIDAnnotation])
+		assert.Contains(t, rctx.NutanixMachine.Finalizers, infrav1.NutanixMachineFinalizer)
 	})
 
 	// VmHasTaskInProgress only reports whether some task is running on the VM, so a
-	// delete task found this way is not adopted into VMDeletionTaskIDAnnotation; the
-	// next reconcile re-lists until the task finishes.
-	t.Run("crash window without annotation requeues without DeleteAsync while Prism has an in-progress task", func(t *testing.T) {
+	// task found this way is not adopted into VMDeletionTaskIDAnnotation; the next
+	// reconcile re-lists until the task finishes.
+	t.Run("crash window without annotation requeues without DeleteAsync while Prism has an in-progress task on the VM", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
 		ntnxMachine := newDeleteMachine(nil)
+		fakeClient := newDeleteFakeClient(t, ntnxMachine)
+		key := client.ObjectKeyFromObject(ntnxMachine)
 		vm := vmmModels.NewVm()
 		vm.Name = ptr.To(vmName)
 		vm.ExtId = ptr.To(vmUUID)
 
-		mockConvergedClient := NewMockConvergedClient(ctrl)
+		mockConvergedClient, rctx, reconciler := reloadDeleteContext(t, ctrl, fakeClient, key)
 		mockConvergedClient.MockVMs.EXPECT().Get(gomock.Any(), vmUUID).Return(vm, nil)
-		mockConvergedClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{{
+		mockConvergedClient.MockTasks.EXPECT().List(gomock.Any(), FilterMatcher{ContainsExtId: vmUUID}).Return([]prismModels.Task{{
 			ExtId:  ptr.To(taskUUID),
 			Status: ptr.To(prismModels.TASKSTATUS_RUNNING),
 		}}, nil)
 
-		rctx := &nctx.MachineContext{
-			Context:         context.Background(),
-			Machine:         &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: vmName}},
-			NutanixMachine:  ntnxMachine,
-			NutanixCluster:  &infrav1.NutanixCluster{ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"}},
-			ConvergedClient: mockConvergedClient.Client,
-		}
-
-		result, err := (&NutanixMachineReconciler{}).reconcileDelete(rctx)
+		result, err := reconciler.reconcileDelete(rctx)
 		require.NoError(t, err)
 		assert.Equal(t, reconcile.Result{RequeueAfter: 5 * time.Second}, result)
-		assert.Empty(t, ntnxMachine.Annotations[VMDeletionTaskIDAnnotation])
-		assert.Contains(t, ntnxMachine.Finalizers, infrav1.NutanixMachineFinalizer)
+		assert.Empty(t, rctx.NutanixMachine.Annotations[VMDeletionTaskIDAnnotation])
+		assert.Contains(t, rctx.NutanixMachine.Finalizers, infrav1.NutanixMachineFinalizer)
 	})
 
-	t.Run("failed delete task then next reconcile submits a new DeleteAsync", func(t *testing.T) {
+	t.Run("FAILED delete-task annotation clears, then restart submits a new DeleteAsync", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
 		ntnxMachine := newDeleteMachine(map[string]string{VMDeletionTaskIDAnnotation: taskUUID})
+		fakeClient := newDeleteFakeClient(t, ntnxMachine)
+		key := client.ObjectKeyFromObject(ntnxMachine)
 		vm := vmmModels.NewVm()
 		vm.Name = ptr.To(vmName)
 		vm.ExtId = ptr.To(vmUUID)
 
-		mockConvergedClient := NewMockConvergedClient(ctrl)
+		mockConvergedClient, rctx, reconciler := reloadDeleteContext(t, ctrl, fakeClient, key)
 		mockConvergedClient.MockTasks.EXPECT().Get(gomock.Any(), taskUUID).Return(&prismModels.Task{
 			ExtId:  ptr.To(taskUUID),
 			Status: ptr.To(prismModels.TASKSTATUS_FAILED),
 		}, nil)
+		// FAILED tasks enrich the error with failed subtasks via Tasks.List.
 		mockConvergedClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return(nil, nil)
-
-		rctx := &nctx.MachineContext{
-			Context:         context.Background(),
-			Machine:         &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: vmName}},
-			NutanixMachine:  ntnxMachine,
-			NutanixCluster:  &infrav1.NutanixCluster{ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"}},
-			ConvergedClient: mockConvergedClient.Client,
-		}
-		reconciler := &NutanixMachineReconciler{}
 
 		result, err := reconciler.reconcileDelete(rctx)
 		require.Error(t, err)
 		assert.Equal(t, reconcile.Result{}, result)
-		assert.Empty(t, ntnxMachine.Annotations[VMDeletionTaskIDAnnotation])
-		assert.Equal(t, infrav1.DeletionFailed, v1beta1conditions.GetReason(ntnxMachine, infrav1.VMProvisionedCondition))
-		assert.Contains(t, ntnxMachine.Finalizers, infrav1.NutanixMachineFinalizer)
+		assert.Empty(t, rctx.NutanixMachine.Annotations[VMDeletionTaskIDAnnotation])
+		assert.Equal(t, infrav1.DeletionFailed, v1beta1conditions.GetReason(rctx.NutanixMachine, infrav1.VMProvisionedCondition))
+		persistAnnotations(t, fakeClient, rctx.NutanixMachine)
 
-		// Next reconcile: annotation cleared, VM still present → submit a new delete.
+		persisted := &infrav1.NutanixMachine{}
+		require.NoError(t, fakeClient.Get(context.Background(), key, persisted))
+		assert.Empty(t, persisted.Annotations[VMDeletionTaskIDAnnotation])
+
+		mockConvergedClient = NewMockConvergedClient(ctrl)
+		rctx = &nctx.MachineContext{
+			Context:         context.Background(),
+			Machine:         &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: vmName}},
+			NutanixMachine:  persisted.DeepCopy(),
+			NutanixCluster:  &infrav1.NutanixCluster{ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"}},
+			ConvergedClient: mockConvergedClient.Client,
+		}
+		reconciler = &NutanixMachineReconciler{Client: fakeClient}
 		mockConvergedClient.MockVMs.EXPECT().Get(gomock.Any(), vmUUID).Return(vm, nil)
-		mockConvergedClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{}, nil)
+		mockConvergedClient.MockTasks.EXPECT().List(gomock.Any(), FilterMatcher{ContainsExtId: vmUUID}).Return([]prismModels.Task{}, nil)
 		mockOp := mockconverged.NewMockOperation[converged.NoEntity](ctrl)
 		mockOp.EXPECT().UUID().Return(newTaskUUID).AnyTimes()
 		mockConvergedClient.MockVMs.EXPECT().DeleteAsync(gomock.Any(), vmUUID).Return(mockOp, nil).Times(1)
@@ -890,47 +929,41 @@ func TestNutanixMachineReconciler_ReconcileDelete_lifecycleRecovery(t *testing.T
 		result, err = reconciler.reconcileDelete(rctx)
 		require.NoError(t, err)
 		assert.Equal(t, reconcile.Result{RequeueAfter: 5 * time.Second}, result)
-		assert.Equal(t, newTaskUUID, ntnxMachine.Annotations[VMDeletionTaskIDAnnotation])
-		assert.Contains(t, ntnxMachine.Finalizers, infrav1.NutanixMachineFinalizer)
+		assert.Equal(t, newTaskUUID, rctx.NutanixMachine.Annotations[VMDeletionTaskIDAnnotation])
+		assert.Contains(t, rctx.NutanixMachine.Finalizers, infrav1.NutanixMachineFinalizer)
 	})
 
-	t.Run("restart then complete: RUNNING keep annotation then SUCCEEDED removes finalizers", func(t *testing.T) {
+	t.Run("RUNNING keeps persisted annotation across restart, then SUCCEEDED removes finalizers", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
 		ntnxMachine := newDeleteMachine(map[string]string{VMDeletionTaskIDAnnotation: taskUUID})
-		mockConvergedClient := NewMockConvergedClient(ctrl)
-		gomock.InOrder(
-			mockConvergedClient.MockTasks.EXPECT().Get(gomock.Any(), taskUUID).Return(&prismModels.Task{
-				ExtId:  ptr.To(taskUUID),
-				Status: ptr.To(prismModels.TASKSTATUS_RUNNING),
-			}, nil),
-			mockConvergedClient.MockTasks.EXPECT().Get(gomock.Any(), taskUUID).Return(&prismModels.Task{
-				ExtId:  ptr.To(taskUUID),
-				Status: ptr.To(prismModels.TASKSTATUS_SUCCEEDED),
-			}, nil),
-		)
-		mockConvergedClient.MockVMs.EXPECT().Get(gomock.Any(), vmUUID).Return(nil, converged.ErrNotFound)
+		fakeClient := newDeleteFakeClient(t, ntnxMachine)
+		key := client.ObjectKeyFromObject(ntnxMachine)
 
-		rctx := &nctx.MachineContext{
-			Context:         context.Background(),
-			Machine:         &capiv1beta2.Machine{ObjectMeta: metav1.ObjectMeta{Name: vmName}},
-			NutanixMachine:  ntnxMachine,
-			NutanixCluster:  &infrav1.NutanixCluster{ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"}},
-			ConvergedClient: mockConvergedClient.Client,
-		}
-		reconciler := &NutanixMachineReconciler{}
+		mockConvergedClient, rctx, reconciler := reloadDeleteContext(t, ctrl, fakeClient, key)
+		mockConvergedClient.MockTasks.EXPECT().Get(gomock.Any(), taskUUID).Return(&prismModels.Task{
+			ExtId:  ptr.To(taskUUID),
+			Status: ptr.To(prismModels.TASKSTATUS_RUNNING),
+		}, nil)
 
 		result, err := reconciler.reconcileDelete(rctx)
 		require.NoError(t, err)
 		assert.Equal(t, reconcile.Result{RequeueAfter: 5 * time.Second}, result)
-		assert.Equal(t, taskUUID, ntnxMachine.Annotations[VMDeletionTaskIDAnnotation])
-		assert.Contains(t, ntnxMachine.Finalizers, infrav1.NutanixMachineFinalizer)
+		assert.Equal(t, taskUUID, rctx.NutanixMachine.Annotations[VMDeletionTaskIDAnnotation])
+		persistAnnotations(t, fakeClient, rctx.NutanixMachine)
+
+		mockConvergedClient, rctx, reconciler = reloadDeleteContext(t, ctrl, fakeClient, key)
+		mockConvergedClient.MockTasks.EXPECT().Get(gomock.Any(), taskUUID).Return(&prismModels.Task{
+			ExtId:  ptr.To(taskUUID),
+			Status: ptr.To(prismModels.TASKSTATUS_SUCCEEDED),
+		}, nil)
+		mockConvergedClient.MockVMs.EXPECT().Get(gomock.Any(), vmUUID).Return(nil, converged.ErrNotFound)
 
 		result, err = reconciler.reconcileDelete(rctx)
 		require.NoError(t, err)
 		assert.Equal(t, reconcile.Result{}, result)
-		assert.Empty(t, ntnxMachine.Annotations[VMDeletionTaskIDAnnotation])
-		assert.NotContains(t, ntnxMachine.Finalizers, infrav1.NutanixMachineFinalizer)
+		assert.Empty(t, rctx.NutanixMachine.Annotations[VMDeletionTaskIDAnnotation])
+		assert.NotContains(t, rctx.NutanixMachine.Finalizers, infrav1.NutanixMachineFinalizer)
 	})
 }
