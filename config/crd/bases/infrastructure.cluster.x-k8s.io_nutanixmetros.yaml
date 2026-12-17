@@ -20,9 +20,13 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - description: References of NutanixFailureDomain objects
-      jsonPath: .spec.failureDomains[*].name
-      name: FailureDomains
+    - description: First NutanixFailureDomain reference
+      jsonPath: .spec.failureDomains[0].name
+      name: FailureDomain_1
+      type: string
+    - description: Second NutanixFailureDomain reference
+      jsonPath: .spec.failureDomains[1].name
+      name: FailureDomain_2
       type: string
     name: v1beta1
     schema:
