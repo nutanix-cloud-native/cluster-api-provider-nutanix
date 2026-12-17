@@ -55,7 +55,8 @@ type NutanixMetroStatus struct {
 // +kubebuilder:storageversion
 // +kubebuilder:metadata:annotations="clusterctl.cluster.x-k8s.io/skip-crd-name-preflight-check=true"
 // +kubebuilder:metadata:labels=clusterctl.cluster.x-k8s.io/move=
-// +kubebuilder:printcolumn:name="FailureDomains",type="string",JSONPath=".spec.failureDomains[*].name",description="References of NutanixFailureDomain objects"
+// +kubebuilder:printcolumn:name="FailureDomain_1",type="string",JSONPath=".spec.failureDomains[0].name",description="First NutanixFailureDomain reference"
+// +kubebuilder:printcolumn:name="FailureDomain_2",type="string",JSONPath=".spec.failureDomains[1].name",description="Second NutanixFailureDomain reference"
 
 // NutanixMetro is the Schema for the NutanixMetro API.
 type NutanixMetro struct {
