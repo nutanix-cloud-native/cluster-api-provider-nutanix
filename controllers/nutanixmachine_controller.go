@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -3543,7 +3544,7 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 		ctrl.LoggerFrom(ctx).Error(err, "failed to mark ClusterCategoryCreatedCondition on NutanixCluster; continuing")
 	}
 
-	nics, err := r.buildDeployNicsFromProfile(rctx, vmName, subnetUUIDs, vmProfile)
+	nics, err := r.buildDeployNicsFromProfile(rctx, vmName, subnetUUIDs, vmProfile, effectiveProject)
 	if err != nil {
 		return nil, err
 	}
@@ -3604,6 +3605,7 @@ func (r *NutanixMachineReconciler) buildDeployNicsFromProfile(
 	vmName string,
 	subnetUUIDs []string,
 	vmProfile *vmmconfig.VmProfile,
+	effectiveProject *nctx.ProjectInfo,
 ) ([]vmmconfig.VmProfileDeployVmNic, error) {
 	log := ctrl.LoggerFrom(rctx.Context)
 
@@ -3613,36 +3615,61 @@ func (r *NutanixMachineReconciler) buildDeployNicsFromProfile(
 		return nil, nil
 	}
 	profileNics := vmProfile.VmConfiguration.Nics
-	if len(subnetUUIDs) > len(profileNics) {
-		log.Info(fmt.Sprintf("vmProfile has %d NICs but %d subnets provided; cannot map vmProfileNicExtId", len(profileNics), len(subnetUUIDs)))
-		err := fmt.Errorf("vmProfile has %d NICs but %d subnets provided; cannot map vmProfileNicExtId", len(profileNics), len(subnetUUIDs))
+	subnetCapable := 0
+	for _, nic := range profileNics {
+		if !profileNicIsSriov(nic) {
+			subnetCapable++
+		}
+	}
+	if len(subnetUUIDs) > subnetCapable {
+		err := fmt.Errorf("vmProfile has %d NICs that take a subnet (%d total) but %d subnets provided; cannot map vmProfileNicExtId",
+			subnetCapable, len(profileNics), len(subnetUUIDs))
+		log.Info(err.Error())
 		setInfraFailure(rctx, capxmetrics.OpProfileNIC, createErrorFailureReason, err)
 		return nil, err
 	}
 
-	subnetByProfileNic := assignSubnetsToProfileNics(profileNics, subnetUUIDs)
-
-	nics := make([]vmmconfig.VmProfileDeployVmNic, 0, len(profileNics))
 	for idx, profileNic := range profileNics {
-		subnetUUID, hasSubnet := subnetByProfileNic[idx]
-		if !hasSubnet && profileNicRequiresSubnet(profileNic) {
-			continue
-		}
 		if profileNic.ExtId == nil || *profileNic.ExtId == "" {
 			err := fmt.Errorf("vmProfile NIC extId missing for nic index %d", idx)
 			setInfraFailure(rctx, capxmetrics.OpProfileNIC, createErrorFailureReason, err)
 			return nil, err
 		}
+	}
+
+	dpOffloadCompatible, err := r.resolveDpOffloadCompatibility(rctx, profileNics, subnetUUIDs, effectiveProject)
+	if err != nil {
+		if !isRetryableAPIError(err) {
+			setInfraFailure(rctx, capxmetrics.OpProfileNIC, createErrorFailureReason, err)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpProfileNIC, err, false)
+		}
+		return nil, err
+	}
+
+	subnetByProfileNic, err := assignSubnetsToProfileNics(profileNics, subnetUUIDs, dpOffloadCompatible)
+	if err != nil {
+		err = fmt.Errorf("cannot deploy VM %s from profile: %w", vmName, err)
+		setInfraFailure(rctx, capxmetrics.OpProfileNIC, createErrorFailureReason, err)
+		return nil, err
+	}
+	logUnattachedSubnets(log, rctx.NutanixMachine.Name, subnetUUIDs, subnetByProfileNic, dpOffloadCompatible)
+
+	nics := make([]vmmconfig.VmProfileDeployVmNic, 0, len(profileNics))
+	for idx, profileNic := range profileNics {
+		subnetUUID, hasSubnet := subnetByProfileNic[idx]
+		if !hasSubnet && profileNicIsVirtio(profileNic) {
+			// More virtio NICs than machine subnets: leave the extra profile NICs out.
+			continue
+		}
 
 		vmNic := vmmconfig.NewVmProfileDeployVmNic()
+		vmNic.VmProfileNicExtId = profileNic.ExtId
 		if hasSubnet {
 			subnetRef := vmmconfig.NewSubnetReference()
 			subnetRef.ExtId = ptr.To(subnetUUID)
 			vmNic.Subnet = subnetRef
 		}
-
-		vmNic.VmProfileNicExtId = profileNic.ExtId
-
 		nics = append(nics, *vmNic)
 	}
 
@@ -3650,33 +3677,145 @@ func (r *NutanixMachineReconciler) buildDeployNicsFromProfile(
 	return nics, nil
 }
 
-// profileNicRequiresSubnet reports whether a VM profile NIC can only be deployed when
-// given a subnet. DP-offload NICs are backed by a NIC profile and can be deployed
-// without one; every other NIC is treated as a regular virtual ethernet NIC.
-func profileNicRequiresSubnet(nic vmmconfig.VmProfileNic) bool {
-	_, isDpOffload := nic.GetBackingInfo().(vmmconfig.VmProfileDpOffloadNicBackingInfo)
-	return !isDpOffload
+// resolveDpOffloadCompatibility returns, per subnet UUID, whether it can back a
+// DP-offload NIC. It only queries Prism when the profile has DP-offload NICs.
+// Without a client every subnet is treated as compatible.
+func (r *NutanixMachineReconciler) resolveDpOffloadCompatibility(
+	rctx *nctx.MachineContext,
+	profileNics []vmmconfig.VmProfileNic,
+	subnetUUIDs []string,
+	effectiveProject *nctx.ProjectInfo,
+) (map[string]services.SubnetDpOffloadInfo, error) {
+	if !slices.ContainsFunc(profileNics, profileNicIsDpOffload) || len(subnetUUIDs) == 0 {
+		return nil, nil
+	}
+	if rctx.ConvergedClient == nil {
+		info := make(map[string]services.SubnetDpOffloadInfo, len(subnetUUIDs))
+		for _, subnetUUID := range subnetUUIDs {
+			info[subnetUUID] = services.SubnetDpOffloadInfo{Name: subnetUUID, Compatible: true}
+		}
+		return info, nil
+	}
+	return services.GetSubnetsDpOffloadInfo(rctx.Context, rctx.ConvergedClient, subnetUUIDs, effectiveProject, rctx.PCVersion)
 }
 
-// assignSubnetsToProfileNics maps the machine subnets, in order, onto VM profile NIC
-// indexes. Subnets go to the NICs that require one first, so the machine's subnets
-// land on regular NICs regardless of where DP-offload NICs sit in the profile. Any
-// remaining subnets then go to the NICs that do not require one.
-func assignSubnetsToProfileNics(profileNics []vmmconfig.VmProfileNic, subnetUUIDs []string) map[int]string {
-	assigned := make(map[int]string, len(subnetUUIDs))
+// profileNicIsDpOffload reports whether the VM profile NIC is a DP-offload NIC.
+func profileNicIsDpOffload(nic vmmconfig.VmProfileNic) bool {
+	_, isDpOffload := nic.GetBackingInfo().(vmmconfig.VmProfileDpOffloadNicBackingInfo)
+	return isDpOffload
+}
+
+// profileNicIsSriov reports whether the VM profile NIC is SR-IOV (including IB).
+// Those NICs typically have no L2 subnet on VmProfileDeployVmNic.
+func profileNicIsSriov(nic vmmconfig.VmProfileNic) bool {
+	if nic.BackingInfoItemDiscriminator_ != nil &&
+		strings.Contains(strings.ToLower(*nic.BackingInfoItemDiscriminator_), "sriov") {
+		return true
+	}
+	backing, ok := nic.GetBackingInfo().(map[string]interface{})
+	if !ok {
+		return false
+	}
+	objectType, _ := backing["$objectType"].(string)
+	return strings.Contains(strings.ToLower(objectType), "sriov")
+}
+
+// profileNicIsVirtio reports whether the VM profile NIC is a regular virtual
+// ethernet NIC (neither DP-offload nor SR-IOV).
+func profileNicIsVirtio(nic vmmconfig.VmProfileNic) bool {
+	return !profileNicIsDpOffload(nic) && !profileNicIsSriov(nic)
+}
+
+// assignSubnetsToProfileNics maps machine subnets onto VM profile NIC indexes by
+// NIC class rather than list position:
+//   - virtio NICs take the machine subnets in order; extra virtio NICs get none
+//     and are left out of the deploy.
+//   - DP-offload NICs always get a subnet, because Prism uses it as DP-offload
+//     NIC network info. Each takes the next subnet not used by a virtio NIC that
+//     is overlay or advanced VLAN, and otherwise reuses the first such subnet.
+//     Basic VLAN subnets are never assigned to a DP-offload NIC.
+//   - SR-IOV/IB NICs get no subnet.
+func assignSubnetsToProfileNics(
+	profileNics []vmmconfig.VmProfileNic,
+	subnetUUIDs []string,
+	dpOffloadInfo map[string]services.SubnetDpOffloadInfo,
+) (map[int]string, error) {
+	assigned := make(map[int]string, len(profileNics))
+	used := make([]bool, len(subnetUUIDs))
+
 	next := 0
-	for _, requiresSubnet := range []bool{true, false} {
-		for idx, nic := range profileNics {
-			if next == len(subnetUUIDs) {
-				return assigned
-			}
-			if profileNicRequiresSubnet(nic) == requiresSubnet {
-				assigned[idx] = subnetUUIDs[next]
-				next++
+	for idx, nic := range profileNics {
+		if !profileNicIsVirtio(nic) || next >= len(subnetUUIDs) {
+			continue
+		}
+		assigned[idx] = subnetUUIDs[next]
+		used[next] = true
+		next++
+	}
+
+	compatible := func(subnetUUID string) bool {
+		return dpOffloadInfo[subnetUUID].Compatible
+	}
+	firstCompatible := slices.IndexFunc(subnetUUIDs, compatible)
+	for idx, nic := range profileNics {
+		if !profileNicIsDpOffload(nic) {
+			continue
+		}
+		pick := -1
+		for i, subnetUUID := range subnetUUIDs {
+			if !used[i] && compatible(subnetUUID) {
+				pick = i
+				break
 			}
 		}
+		if pick < 0 {
+			pick = firstCompatible
+		}
+		if pick < 0 {
+			return nil, services.NewTerminalError(dpOffloadNoSubnetMessage(*nic.ExtId, subnetUUIDs, dpOffloadInfo))
+		}
+		assigned[idx] = subnetUUIDs[pick]
+		used[pick] = true
 	}
-	return assigned
+	return assigned, nil
+}
+
+// logUnattachedSubnets reports machine subnets that no profile NIC received, which
+// happens when a basic VLAN is skipped for a DP-offload NIC.
+func logUnattachedSubnets(
+	log logr.Logger,
+	machineName string,
+	subnetUUIDs []string,
+	subnetByProfileNic map[int]string,
+	dpOffloadInfo map[string]services.SubnetDpOffloadInfo,
+) {
+	attached := make(map[string]bool, len(subnetByProfileNic))
+	for _, subnetUUID := range subnetByProfileNic {
+		attached[subnetUUID] = true
+	}
+	for _, subnetUUID := range subnetUUIDs {
+		if attached[subnetUUID] {
+			continue
+		}
+		log.Info(fmt.Sprintf(
+			"subnet %s is listed on NutanixMachine %s but not attached to any NIC: DP-offload NICs require Overlay or Advanced VLAN",
+			cmp.Or(dpOffloadInfo[subnetUUID].Name, subnetUUID), machineName,
+		))
+	}
+}
+
+func dpOffloadNoSubnetMessage(nicExtID string, subnetUUIDs []string, dpOffloadInfo map[string]services.SubnetDpOffloadInfo) string {
+	if len(subnetUUIDs) == 0 {
+		return fmt.Sprintf("DP Offload NIC %s requires a subnet but the machine lists none (DP Offload NIC Network Info would be EMPTY)", nicExtID)
+	}
+	names := make([]string, len(subnetUUIDs))
+	for i, subnetUUID := range subnetUUIDs {
+		names[i] = cmp.Or(dpOffloadInfo[subnetUUID].Name, subnetUUID)
+	}
+	return fmt.Sprintf(
+		"DP Offload NIC %s requires an Overlay or Advanced VLAN subnet; none of the machine subnets qualify (basic VLAN): %s",
+		nicExtID, strings.Join(names, ", "),
+	)
 }
 
 func (r *NutanixMachineReconciler) logProfileNicMapping(

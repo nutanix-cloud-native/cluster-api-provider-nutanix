@@ -6942,6 +6942,12 @@ func TestNutanixMachineReconciler_buildDeployNicsFromProfile(t *testing.T) {
 		require.NoError(t, nic.SetBackingInfo(*backing))
 		return *nic
 	}
+	sriovNic := func(extID string) vmmModels.VmProfileNic {
+		nic := vmmModels.NewVmProfileNic()
+		nic.ExtId = ptr.To(extID)
+		nic.BackingInfoItemDiscriminator_ = ptr.To("vmm.v4.ahv.config.VmProfileSriovNicBackingInfo")
+		return *nic
+	}
 	profileWith := func(nics ...vmmModels.VmProfileNic) *vmmModels.VmProfile {
 		profile := vmmModels.NewVmProfile()
 		profile.VmConfiguration = vmmModels.NewVmProfileVmConfiguration()
@@ -6990,46 +6996,93 @@ func TestNutanixMachineReconciler_buildDeployNicsFromProfile(t *testing.T) {
 			want:        []deployNic{{"nic-1", "subnet-1"}, {"nic-2", "subnet-2"}},
 		},
 		{
-			name:        "deploys only as many regular NICs as subnets",
+			name:        "leaves extra regular NICs out when there are fewer subnets",
 			profile:     profileWith(regularNic("nic-1"), regularNic("nic-2")),
 			subnetUUIDs: []string{"subnet-1"},
 			want:        []deployNic{{"nic-1", "subnet-1"}},
 		},
 		{
-			name:        "deploys a DP-offload NIC without a subnet alongside the regular NIC",
+			name:        "one virtio plus one DP-offload with a single subnet maps both",
 			profile:     profileWith(regularNic("nic-1"), dpOffloadNic("dp-1")),
 			subnetUUIDs: []string{"subnet-1"},
-			want:        []deployNic{{"nic-1", "subnet-1"}, {"dp-1", ""}},
+			want:        []deployNic{{"nic-1", "subnet-1"}, {"dp-1", "subnet-1"}},
 		},
 		{
-			name:        "gives the subnet to the regular NIC when the DP-offload NIC comes first",
+			name:        "gives the first subnet to a leading DP-offload NIC when only one is listed",
 			profile:     profileWith(dpOffloadNic("dp-1"), regularNic("nic-1")),
 			subnetUUIDs: []string{"subnet-1"},
-			want:        []deployNic{{"dp-1", ""}, {"nic-1", "subnet-1"}},
+			want:        []deployNic{{"dp-1", "subnet-1"}, {"nic-1", "subnet-1"}},
 		},
 		{
-			name:        "gives remaining subnets to DP-offload NICs after the regular NICs",
+			name:        "gives the second subnet to the DP-offload NIC when two are listed",
+			profile:     profileWith(regularNic("nic-1"), dpOffloadNic("dp-1")),
+			subnetUUIDs: []string{"subnet-1", "subnet-2"},
+			want:        []deployNic{{"nic-1", "subnet-1"}, {"dp-1", "subnet-2"}},
+		},
+		{
+			name:        "regular NIC keeps the first subnet even when DP-offload NIC comes first",
 			profile:     profileWith(dpOffloadNic("dp-1"), regularNic("nic-1")),
 			subnetUUIDs: []string{"subnet-1", "subnet-2"},
 			want:        []deployNic{{"dp-1", "subnet-2"}, {"nic-1", "subnet-1"}},
 		},
 		{
+			name:        "DP-offload-only profile maps subnets in order",
+			profile:     profileWith(dpOffloadNic("dp-1"), dpOffloadNic("dp-2")),
+			subnetUUIDs: []string{"subnet-1", "subnet-2"},
+			want:        []deployNic{{"dp-1", "subnet-1"}, {"dp-2", "subnet-2"}},
+		},
+		{
+			name:        "mix profile extra DP-offload NICs reuse the first subnet instead of empty",
+			profile:     profileWith(regularNic("nic-1"), dpOffloadNic("dp-1"), dpOffloadNic("dp-2"), dpOffloadNic("dp-3")),
+			subnetUUIDs: []string{"subnet-1"},
+			want: []deployNic{
+				{"nic-1", "subnet-1"},
+				{"dp-1", "subnet-1"},
+				{"dp-2", "subnet-1"},
+				{"dp-3", "subnet-1"},
+			},
+		},
+		{
+			name:        "deploys an SR-IOV NIC without a subnet",
+			profile:     profileWith(regularNic("nic-1"), sriovNic("sriov-1")),
+			subnetUUIDs: []string{"subnet-1"},
+			want:        []deployNic{{"nic-1", "subnet-1"}, {"sriov-1", ""}},
+		},
+		{
 			name:        "fails when there are more subnets than profile NICs",
 			profile:     profileWith(regularNic("nic-1"), dpOffloadNic("dp-1")),
 			subnetUUIDs: []string{"subnet-1", "subnet-2", "subnet-3"},
-			wantErr:     "vmProfile has 2 NICs but 3 subnets provided",
+			wantErr:     "vmProfile has 2 NICs that take a subnet (2 total) but 3 subnets provided",
 		},
 		{
-			name:        "fails when a deployed DP-offload NIC has no extId",
+			name:        "does not count SR-IOV NICs toward the subnet limit",
+			profile:     profileWith(regularNic("nic-1"), sriovNic("sriov-1"), sriovNic("sriov-2")),
+			subnetUUIDs: []string{"subnet-1", "subnet-2"},
+			wantErr:     "vmProfile has 1 NICs that take a subnet (3 total) but 2 subnets provided",
+		},
+		{
+			name:        "accepts one subnet for one virtio plus one SR-IOV NIC",
+			profile:     profileWith(regularNic("nic-1"), sriovNic("sriov-1")),
+			subnetUUIDs: []string{"subnet-1"},
+			want:        []deployNic{{"nic-1", "subnet-1"}, {"sriov-1", ""}},
+		},
+		{
+			name:        "fails when a DP-offload NIC has no extId",
 			profile:     profileWith(regularNic("nic-1"), dpOffloadNic("")),
 			subnetUUIDs: []string{"subnet-1"},
 			wantErr:     "vmProfile NIC extId missing for nic index 1",
 		},
 		{
-			name:        "ignores a missing extId on a regular NIC that is not deployed",
+			name:        "fails when a regular NIC has no extId",
 			profile:     profileWith(regularNic("nic-1"), regularNic("")),
 			subnetUUIDs: []string{"subnet-1"},
-			want:        []deployNic{{"nic-1", "subnet-1"}},
+			wantErr:     "vmProfile NIC extId missing for nic index 1",
+		},
+		{
+			name:        "fails when a DP-offload NIC exists and no subnets are listed",
+			profile:     profileWith(regularNic("nic-1"), dpOffloadNic("dp-1")),
+			subnetUUIDs: nil,
+			wantErr:     "DP Offload NIC dp-1 requires a subnet",
 		},
 	}
 
@@ -7053,9 +7106,94 @@ func TestNutanixMachineReconciler_buildDeployNicsFromProfile(t *testing.T) {
 		profile := vmmModels.NewVmProfile()
 		require.NoError(t, json.Unmarshal([]byte(profileJSON), profile))
 
-		nics, err := (&NutanixMachineReconciler{}).buildDeployNicsFromProfile(newMachineContext(), "test-vm", []string{"subnet-1"}, profile)
+		nics, err := (&NutanixMachineReconciler{}).buildDeployNicsFromProfile(newMachineContext(), "test-vm", []string{"subnet-1"}, profile, nil)
 		require.NoError(t, err)
-		assert.Equal(t, []deployNic{{"nic-1", "subnet-1"}, {"dp-1", ""}}, toDeployNics(nics))
+		assert.Equal(t, []deployNic{{"nic-1", "subnet-1"}, {"dp-1", "subnet-1"}}, toDeployNics(nics))
+	})
+
+	overlay := subnetModels.SUBNETTYPE_OVERLAY
+	vlan := subnetModels.SUBNETTYPE_VLAN
+	overlaySubnet := func(id, name string) *subnetModels.Subnet {
+		return &subnetModels.Subnet{ExtId: ptr.To(id), Name: ptr.To(name), SubnetType: &overlay}
+	}
+	vlanSubnet := func(id, name string, advanced bool) *subnetModels.Subnet {
+		return &subnetModels.Subnet{ExtId: ptr.To(id), Name: ptr.To(name), SubnetType: &vlan, IsAdvancedNetworking: ptr.To(advanced)}
+	}
+	contextWithSubnets := func(ctrl *gomock.Controller, subnets ...*subnetModels.Subnet) *nctx.MachineContext {
+		mockClient := NewMockConvergedClient(ctrl)
+		for _, s := range subnets {
+			mockClient.MockSubnets.EXPECT().Get(gomock.Any(), *s.ExtId).Return(s, nil)
+		}
+		rctx := newMachineContext()
+		rctx.ConvergedClient = mockClient.Client
+		return rctx
+	}
+
+	t.Run("skips a basic VLAN for the DP-offload NIC and reuses the overlay", func(t *testing.T) {
+		// vv: profile [virtio, dp-offload] with spec.subnet [uvm_network, prism-central-network].
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		rctx := contextWithSubnets(ctrl,
+			overlaySubnet("uvm", "uvm_network"),
+			vlanSubnet("pc", "prism-central-network", false),
+		)
+
+		nics, err := (&NutanixMachineReconciler{}).buildDeployNicsFromProfile(
+			rctx, "test-vm", []string{"uvm", "pc"}, profileWith(regularNic("nic-1"), dpOffloadNic("dp-1")), nil)
+		require.NoError(t, err)
+		assert.Equal(t, []deployNic{{"nic-1", "uvm"}, {"dp-1", "uvm"}}, toDeployNics(nics))
+	})
+
+	t.Run("gives a basic VLAN to a regular NIC and the overlay to the DP-offload NIC", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		rctx := contextWithSubnets(ctrl,
+			vlanSubnet("pc", "prism-central-network", false),
+			overlaySubnet("uvm", "uvm_network"),
+		)
+
+		nics, err := (&NutanixMachineReconciler{}).buildDeployNicsFromProfile(
+			rctx, "test-vm", []string{"pc", "uvm"}, profileWith(regularNic("nic-1"), dpOffloadNic("dp-1")), nil)
+		require.NoError(t, err)
+		assert.Equal(t, []deployNic{{"nic-1", "pc"}, {"dp-1", "uvm"}}, toDeployNics(nics))
+	})
+
+	t.Run("accepts an advanced VLAN on a DP-offload NIC", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		rctx := contextWithSubnets(ctrl,
+			overlaySubnet("uvm", "uvm_network"),
+			vlanSubnet("adv", "advanced-vlan", true),
+		)
+
+		nics, err := (&NutanixMachineReconciler{}).buildDeployNicsFromProfile(
+			rctx, "test-vm", []string{"uvm", "adv"}, profileWith(regularNic("nic-1"), dpOffloadNic("dp-1")), nil)
+		require.NoError(t, err)
+		assert.Equal(t, []deployNic{{"nic-1", "uvm"}, {"dp-1", "adv"}}, toDeployNics(nics))
+	})
+
+	t.Run("fails terminally when only basic VLANs are available for a DP-offload NIC", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		rctx := contextWithSubnets(ctrl, vlanSubnet("pc", "prism-central-network", false))
+
+		_, err := (&NutanixMachineReconciler{}).buildDeployNicsFromProfile(
+			rctx, "test-vm", []string{"pc"}, profileWith(regularNic("nic-1"), dpOffloadNic("dp-1")), nil)
+		require.ErrorContains(t, err, "requires an Overlay or Advanced VLAN subnet")
+		require.ErrorContains(t, err, "prism-central-network")
+		assert.NotNil(t, rctx.NutanixMachine.Status.FailureReason)
+		assert.False(t, isRetryableAPIError(err))
+	})
+
+	t.Run("does not look up subnets when the profile has no DP-offload NIC", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		rctx := contextWithSubnets(ctrl)
+
+		nics, err := (&NutanixMachineReconciler{}).buildDeployNicsFromProfile(
+			rctx, "test-vm", []string{"subnet-1"}, profileWith(regularNic("nic-1")), nil)
+		require.NoError(t, err)
+		assert.Equal(t, []deployNic{{"nic-1", "subnet-1"}}, toDeployNics(nics))
 	})
 
 	for _, tt := range tests {
@@ -7063,7 +7201,7 @@ func TestNutanixMachineReconciler_buildDeployNicsFromProfile(t *testing.T) {
 			rctx := newMachineContext()
 			reconciler := &NutanixMachineReconciler{}
 
-			nics, err := reconciler.buildDeployNicsFromProfile(rctx, "test-vm", tt.subnetUUIDs, tt.profile)
+			nics, err := reconciler.buildDeployNicsFromProfile(rctx, "test-vm", tt.subnetUUIDs, tt.profile, nil)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				assert.NotNil(t, rctx.NutanixMachine.Status.FailureReason)

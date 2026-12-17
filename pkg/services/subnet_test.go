@@ -422,6 +422,28 @@ func TestGetSubnetUUIDList(t *testing.T) {
 	})
 }
 
+func TestSubnetSupportsDpOffload(t *testing.T) {
+	vlan := subnetModels.SUBNETTYPE_VLAN
+	overlay := subnetModels.SUBNETTYPE_OVERLAY
+
+	tests := []struct {
+		name string
+		in   *subnetModels.Subnet
+		want bool
+	}{
+		{name: "nil subnet", in: nil, want: false},
+		{name: "overlay", in: &subnetModels.Subnet{SubnetType: &overlay}, want: true},
+		{name: "advanced vlan", in: &subnetModels.Subnet{SubnetType: &vlan, IsAdvancedNetworking: ptr.To(true)}, want: true},
+		{name: "basic vlan", in: &subnetModels.Subnet{SubnetType: &vlan, IsAdvancedNetworking: ptr.To(false)}, want: false},
+		{name: "vlan with advanced flag unset", in: &subnetModels.Subnet{SubnetType: &vlan}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, SubnetSupportsDpOffload(tt.in))
+		})
+	}
+}
+
 func TestSubnetNetworkKey(t *testing.T) {
 	vlan := subnetModels.SUBNETTYPE_VLAN
 	overlay := subnetModels.SUBNETTYPE_OVERLAY

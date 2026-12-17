@@ -32,7 +32,10 @@ import (
 	v4Converged "github.com/nutanix-cloud-native/prism-go-client/converged/v4"
 )
 
-const subnetTypeOverlay = "OVERLAY"
+const (
+	subnetTypeOverlay = "OVERLAY"
+	subnetTypeVLAN    = "VLAN"
+)
 
 // subnetBelongsToCluster checks if a subnet belongs to the specified PE cluster.
 // It checks both ClusterReference (single UUID) and ClusterReferenceList (list of UUIDs).
@@ -68,6 +71,59 @@ func isSubnetUsableForProject(subnet *subnetModels.Subnet, projectExtID string) 
 	}
 	// Explicitly shared with the project.
 	return slices.Contains(subnet.SharedWithProjects, projectExtID)
+}
+
+// SubnetSupportsDpOffload reports whether Prism will accept the subnet as DP-offload
+// NIC network info. Overlay always qualifies; VLAN qualifies only when it is advanced
+// networking. Basic VLAN is rejected by Prism with "DP Offload NIC Network Info".
+func SubnetSupportsDpOffload(subnet *subnetModels.Subnet) bool {
+	if subnet == nil || subnet.SubnetType == nil {
+		return false
+	}
+	switch subnet.SubnetType.GetName() {
+	case subnetTypeOverlay:
+		return true
+	case subnetTypeVLAN:
+		return ptr.Deref(subnet.IsAdvancedNetworking, false)
+	default:
+		return false
+	}
+}
+
+// SubnetDpOffloadInfo describes whether a resolved subnet can back a DP-offload NIC.
+type SubnetDpOffloadInfo struct {
+	Name       string
+	Compatible bool
+}
+
+// GetSubnetsDpOffloadInfo resolves each subnet UUID once and reports its display
+// name and DP-offload compatibility, keyed by UUID.
+func GetSubnetsDpOffloadInfo(
+	ctx context.Context,
+	client *v4Converged.Client,
+	subnetUUIDs []string,
+	project *nctx.ProjectInfo,
+	pcVersion string,
+) (map[string]SubnetDpOffloadInfo, error) {
+	if client == nil {
+		return nil, fmt.Errorf("cannot resolve subnets if nutanix client is nil")
+	}
+	info := make(map[string]SubnetDpOffloadInfo, len(subnetUUIDs))
+	for _, subnetUUID := range subnetUUIDs {
+		if _, seen := info[subnetUUID]; seen {
+			continue
+		}
+		subnet, err := GetSubnet(ctx, client, "", nil, ptr.To(subnetUUID), project, pcVersion)
+		if err != nil {
+			return nil, err
+		}
+		name := subnetUUID
+		if subnet != nil && ptr.Deref(subnet.Name, "") != "" {
+			name = *subnet.Name
+		}
+		info[subnetUUID] = SubnetDpOffloadInfo{Name: name, Compatible: SubnetSupportsDpOffload(subnet)}
+	}
+	return info, nil
 }
 
 // subnetReachableFromPE returns true if the subnet is usable from the given
