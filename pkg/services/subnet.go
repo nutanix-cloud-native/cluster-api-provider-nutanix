@@ -118,7 +118,7 @@ func GetSubnetsDpOffloadInfo(
 			return nil, err
 		}
 		name := subnetUUID
-		if subnet != nil && ptr.Deref(subnet.Name, "") != "" {
+		if ptr.Deref(subnet.Name, "") != "" {
 			name = *subnet.Name
 		}
 		info[subnetUUID] = SubnetDpOffloadInfo{Name: name, Compatible: SubnetSupportsDpOffload(subnet)}

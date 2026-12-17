@@ -444,6 +444,57 @@ func TestSubnetSupportsDpOffload(t *testing.T) {
 	}
 }
 
+func TestGetSubnetsDpOffloadInfo(t *testing.T) {
+	ctx := context.Background()
+	overlay := subnetModels.SUBNETTYPE_OVERLAY
+
+	t.Run("errors when the client is nil", func(t *testing.T) {
+		_, err := GetSubnetsDpOffloadInfo(ctx, nil, []string{"subnet-1"}, nil, "")
+		require.ErrorContains(t, err, "nutanix client is nil")
+	})
+
+	t.Run("looks up a duplicate UUID only once", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		client := NewMockConvergedClient(ctrl)
+		subnet := &subnetModels.Subnet{
+			ExtId:      ptr.To("subnet-1"),
+			Name:       ptr.To("uvm_network"),
+			SubnetType: &overlay,
+		}
+		client.MockSubnets.EXPECT().Get(gomock.Any(), "subnet-1").Return(subnet, nil).Times(1)
+
+		got, err := GetSubnetsDpOffloadInfo(ctx, client.Client, []string{"subnet-1", "subnet-1"}, nil, "")
+		require.NoError(t, err)
+		require.Equal(t, map[string]SubnetDpOffloadInfo{
+			"subnet-1": {Name: "uvm_network", Compatible: true},
+		}, got)
+	})
+
+	t.Run("falls back to the UUID when the subnet name is empty", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		client := NewMockConvergedClient(ctrl)
+		client.MockSubnets.EXPECT().Get(gomock.Any(), "subnet-1").Return(
+			&subnetModels.Subnet{ExtId: ptr.To("subnet-1"), SubnetType: &overlay}, nil)
+
+		got, err := GetSubnetsDpOffloadInfo(ctx, client.Client, []string{"subnet-1"}, nil, "")
+		require.NoError(t, err)
+		assert.Equal(t, "subnet-1", got["subnet-1"].Name)
+		assert.True(t, got["subnet-1"].Compatible)
+	})
+
+	t.Run("returns a Get error unchanged", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		client := NewMockConvergedClient(ctrl)
+		getErr := &converged.APIError{Kind: converged.ErrNotFound, Cause: errors.New("entity not found")}
+		client.MockSubnets.EXPECT().Get(gomock.Any(), "missing").Return(nil, getErr)
+
+		_, err := GetSubnetsDpOffloadInfo(ctx, client.Client, []string{"missing"}, nil, "")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, getErr)
+		assert.True(t, converged.IsNotFound(err))
+	})
+}
+
 func TestSubnetNetworkKey(t *testing.T) {
 	vlan := subnetModels.SUBNETTYPE_VLAN
 	overlay := subnetModels.SUBNETTYPE_OVERLAY

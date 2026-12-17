@@ -3639,6 +3639,7 @@ func (r *NutanixMachineReconciler) buildDeployNicsFromProfile(
 
 	dpOffloadCompatible, err := r.resolveDpOffloadCompatibility(rctx, profileNics, subnetUUIDs, effectiveProject)
 	if err != nil {
+		err = fmt.Errorf("failed to resolve DP-offload subnets for VM %s: %w", vmName, err)
 		if !isRetryableAPIError(err) {
 			setInfraFailure(rctx, capxmetrics.OpProfileNIC, createErrorFailureReason, err)
 		} else {
@@ -3653,7 +3654,9 @@ func (r *NutanixMachineReconciler) buildDeployNicsFromProfile(
 		setInfraFailure(rctx, capxmetrics.OpProfileNIC, createErrorFailureReason, err)
 		return nil, err
 	}
-	logUnattachedSubnets(log, rctx.NutanixMachine.Name, subnetUUIDs, subnetByProfileNic, dpOffloadCompatible)
+	if dpOffloadCompatible != nil {
+		logUnattachedSubnets(log, rctx.NutanixMachine.Name, subnetUUIDs, subnetByProfileNic, dpOffloadCompatible)
+	}
 
 	nics := make([]vmmconfig.VmProfileDeployVmNic, 0, len(profileNics))
 	for idx, profileNic := range profileNics {
@@ -3679,7 +3682,6 @@ func (r *NutanixMachineReconciler) buildDeployNicsFromProfile(
 
 // resolveDpOffloadCompatibility returns, per subnet UUID, whether it can back a
 // DP-offload NIC. It only queries Prism when the profile has DP-offload NICs.
-// Without a client every subnet is treated as compatible.
 func (r *NutanixMachineReconciler) resolveDpOffloadCompatibility(
 	rctx *nctx.MachineContext,
 	profileNics []vmmconfig.VmProfileNic,
@@ -3688,13 +3690,6 @@ func (r *NutanixMachineReconciler) resolveDpOffloadCompatibility(
 ) (map[string]services.SubnetDpOffloadInfo, error) {
 	if !slices.ContainsFunc(profileNics, profileNicIsDpOffload) || len(subnetUUIDs) == 0 {
 		return nil, nil
-	}
-	if rctx.ConvergedClient == nil {
-		info := make(map[string]services.SubnetDpOffloadInfo, len(subnetUUIDs))
-		for _, subnetUUID := range subnetUUIDs {
-			info[subnetUUID] = services.SubnetDpOffloadInfo{Name: subnetUUID, Compatible: true}
-		}
-		return info, nil
 	}
 	return services.GetSubnetsDpOffloadInfo(rctx.Context, rctx.ConvergedClient, subnetUUIDs, effectiveProject, rctx.PCVersion)
 }
@@ -3705,11 +3700,13 @@ func profileNicIsDpOffload(nic vmmconfig.VmProfileNic) bool {
 	return isDpOffload
 }
 
-// profileNicIsSriov reports whether the VM profile NIC is SR-IOV (including IB).
+// profileNicIsSriov reports whether the VM profile NIC is SR-IOV.
 // Those NICs typically have no L2 subnet on VmProfileDeployVmNic.
+// The SDK does not expose a typed SR-IOV backing (unlike VmProfileDpOffloadNicBackingInfo),
+// so this matches the discriminator / $objectType used by Prism (VmProfileSriovNicBackingInfo).
 func profileNicIsSriov(nic vmmconfig.VmProfileNic) bool {
-	if nic.BackingInfoItemDiscriminator_ != nil &&
-		strings.Contains(strings.ToLower(*nic.BackingInfoItemDiscriminator_), "sriov") {
+	const sriovObject = "vmprofilesriovnicbackinginfo"
+	if strings.Contains(strings.ToLower(ptr.Deref(nic.BackingInfoItemDiscriminator_, "")), sriovObject) {
 		return true
 	}
 	backing, ok := nic.GetBackingInfo().(map[string]interface{})
@@ -3717,7 +3714,7 @@ func profileNicIsSriov(nic vmmconfig.VmProfileNic) bool {
 		return false
 	}
 	objectType, _ := backing["$objectType"].(string)
-	return strings.Contains(strings.ToLower(objectType), "sriov")
+	return strings.Contains(strings.ToLower(objectType), sriovObject)
 }
 
 // profileNicIsVirtio reports whether the VM profile NIC is a regular virtual

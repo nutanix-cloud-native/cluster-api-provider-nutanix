@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -6976,6 +6977,42 @@ func TestNutanixMachineReconciler_buildDeployNicsFromProfile(t *testing.T) {
 		return out
 	}
 
+	overlay := subnetModels.SUBNETTYPE_OVERLAY
+	vlan := subnetModels.SUBNETTYPE_VLAN
+	overlaySubnet := func(id, name string) *subnetModels.Subnet {
+		return &subnetModels.Subnet{ExtId: ptr.To(id), Name: ptr.To(name), SubnetType: &overlay}
+	}
+	vlanSubnet := func(id, name string, advanced bool) *subnetModels.Subnet {
+		return &subnetModels.Subnet{ExtId: ptr.To(id), Name: ptr.To(name), SubnetType: &vlan, IsAdvancedNetworking: ptr.To(advanced)}
+	}
+	contextWithSubnets := func(ctrl *gomock.Controller, subnets ...*subnetModels.Subnet) *nctx.MachineContext {
+		mockClient := NewMockConvergedClient(ctrl)
+		for _, s := range subnets {
+			mockClient.MockSubnets.EXPECT().Get(gomock.Any(), *s.ExtId).Return(s, nil)
+		}
+		rctx := newMachineContext()
+		rctx.ConvergedClient = mockClient.Client
+		return rctx
+	}
+	machineContextForProfile := func(t *testing.T, profile *vmmModels.VmProfile, subnetUUIDs []string, wantErr string) *nctx.MachineContext {
+		t.Helper()
+		if wantErr != "" || len(subnetUUIDs) == 0 || profile.VmConfiguration == nil ||
+			!slices.ContainsFunc(profile.VmConfiguration.Nics, profileNicIsDpOffload) {
+			return newMachineContext()
+		}
+		ctrl := gomock.NewController(t)
+		subnets := make([]*subnetModels.Subnet, 0, len(subnetUUIDs))
+		seen := map[string]bool{}
+		for _, id := range subnetUUIDs {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			subnets = append(subnets, overlaySubnet(id, id))
+		}
+		return contextWithSubnets(ctrl, subnets...)
+	}
+
 	tests := []struct {
 		name        string
 		profile     *vmmModels.VmProfile
@@ -7106,28 +7143,12 @@ func TestNutanixMachineReconciler_buildDeployNicsFromProfile(t *testing.T) {
 		profile := vmmModels.NewVmProfile()
 		require.NoError(t, json.Unmarshal([]byte(profileJSON), profile))
 
-		nics, err := (&NutanixMachineReconciler{}).buildDeployNicsFromProfile(newMachineContext(), "test-vm", []string{"subnet-1"}, profile, nil)
+		ctrl := gomock.NewController(t)
+		rctx := contextWithSubnets(ctrl, overlaySubnet("subnet-1", "subnet-1"))
+		nics, err := (&NutanixMachineReconciler{}).buildDeployNicsFromProfile(rctx, "test-vm", []string{"subnet-1"}, profile, nil)
 		require.NoError(t, err)
 		assert.Equal(t, []deployNic{{"nic-1", "subnet-1"}, {"dp-1", "subnet-1"}}, toDeployNics(nics))
 	})
-
-	overlay := subnetModels.SUBNETTYPE_OVERLAY
-	vlan := subnetModels.SUBNETTYPE_VLAN
-	overlaySubnet := func(id, name string) *subnetModels.Subnet {
-		return &subnetModels.Subnet{ExtId: ptr.To(id), Name: ptr.To(name), SubnetType: &overlay}
-	}
-	vlanSubnet := func(id, name string, advanced bool) *subnetModels.Subnet {
-		return &subnetModels.Subnet{ExtId: ptr.To(id), Name: ptr.To(name), SubnetType: &vlan, IsAdvancedNetworking: ptr.To(advanced)}
-	}
-	contextWithSubnets := func(ctrl *gomock.Controller, subnets ...*subnetModels.Subnet) *nctx.MachineContext {
-		mockClient := NewMockConvergedClient(ctrl)
-		for _, s := range subnets {
-			mockClient.MockSubnets.EXPECT().Get(gomock.Any(), *s.ExtId).Return(s, nil)
-		}
-		rctx := newMachineContext()
-		rctx.ConvergedClient = mockClient.Client
-		return rctx
-	}
 
 	t.Run("skips a basic VLAN for the DP-offload NIC and reuses the overlay", func(t *testing.T) {
 		// vv: profile [virtio, dp-offload] with spec.subnet [uvm_network, prism-central-network].
@@ -7196,9 +7217,55 @@ func TestNutanixMachineReconciler_buildDeployNicsFromProfile(t *testing.T) {
 		assert.Equal(t, []deployNic{{"nic-1", "subnet-1"}}, toDeployNics(nics))
 	})
 
+	t.Run("DP-only profile skips a leading basic VLAN and reuses the overlay", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		rctx := contextWithSubnets(ctrl,
+			vlanSubnet("pc", "prism-central-network", false),
+			overlaySubnet("uvm", "uvm_network"),
+		)
+
+		nics, err := (&NutanixMachineReconciler{}).buildDeployNicsFromProfile(
+			rctx, "test-vm", []string{"pc", "uvm"}, profileWith(dpOffloadNic("dp-1"), dpOffloadNic("dp-2")), nil)
+		require.NoError(t, err)
+		assert.Equal(t, []deployNic{{"dp-1", "uvm"}, {"dp-2", "uvm"}}, toDeployNics(nics))
+	})
+
+	t.Run("does not set failure status when subnet lookup is retryable", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		mockClient := NewMockConvergedClient(ctrl)
+		mockClient.MockSubnets.EXPECT().Get(gomock.Any(), "subnet-1").
+			Return(nil, &converged.APIError{Kind: converged.ErrInternal, Message: "pc internal error"})
+		rctx := newMachineContext()
+		rctx.ConvergedClient = mockClient.Client
+
+		_, err := (&NutanixMachineReconciler{}).buildDeployNicsFromProfile(
+			rctx, "test-vm", []string{"subnet-1"}, profileWith(dpOffloadNic("dp-1")), nil)
+		require.ErrorContains(t, err, "failed to resolve DP-offload subnets for VM test-vm")
+		assert.True(t, isRetryableAPIError(err))
+		assert.Nil(t, rctx.NutanixMachine.Status.FailureReason)
+	})
+
+	t.Run("sets terminal failure when subnet lookup is not found", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		mockClient := NewMockConvergedClient(ctrl)
+		mockClient.MockSubnets.EXPECT().Get(gomock.Any(), "subnet-1").
+			Return(nil, &converged.APIError{Kind: converged.ErrNotFound, Message: "subnet not found"})
+		rctx := newMachineContext()
+		rctx.ConvergedClient = mockClient.Client
+
+		_, err := (&NutanixMachineReconciler{}).buildDeployNicsFromProfile(
+			rctx, "test-vm", []string{"subnet-1"}, profileWith(dpOffloadNic("dp-1")), nil)
+		require.ErrorContains(t, err, "failed to resolve DP-offload subnets for VM test-vm")
+		assert.False(t, isRetryableAPIError(err))
+		assert.NotNil(t, rctx.NutanixMachine.Status.FailureReason)
+	})
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rctx := newMachineContext()
+			rctx := machineContextForProfile(t, tt.profile, tt.subnetUUIDs, tt.wantErr)
 			reconciler := &NutanixMachineReconciler{}
 
 			nics, err := reconciler.buildDeployNicsFromProfile(rctx, "test-vm", tt.subnetUUIDs, tt.profile, nil)
