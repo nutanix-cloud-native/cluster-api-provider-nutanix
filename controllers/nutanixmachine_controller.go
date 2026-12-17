@@ -3615,26 +3615,25 @@ func (r *NutanixMachineReconciler) buildDeployNicsFromProfile(
 		return nil, nil
 	}
 	profileNics := vmProfile.VmConfiguration.Nics
-	subnetCapable := 0
-	for _, nic := range profileNics {
-		if profileNicTakesSubnet(nic) {
-			subnetCapable++
-		}
-	}
-	if len(subnetUUIDs) > subnetCapable {
-		err := fmt.Errorf("vmProfile has %d NICs that take a subnet (%d total) but %d subnets provided; cannot map vmProfileNicExtId",
-			subnetCapable, len(profileNics), len(subnetUUIDs))
-		log.Info(err.Error())
-		setInfraFailure(rctx, capxmetrics.OpProfileNIC, createErrorFailureReason, err)
-		return nil, err
-	}
-
 	for idx, profileNic := range profileNics {
 		if profileNic.ExtId == nil || *profileNic.ExtId == "" {
 			err := fmt.Errorf("vmProfile NIC extId missing for nic index %d", idx)
 			setInfraFailure(rctx, capxmetrics.OpProfileNIC, createErrorFailureReason, err)
 			return nil, err
 		}
+		if err := validateProfileNicBacking(profileNic); err != nil {
+			err = fmt.Errorf("cannot deploy VM %s from profile: %w", vmName, err)
+			setInfraFailure(rctx, capxmetrics.OpProfileNIC, createErrorFailureReason, err)
+			return nil, err
+		}
+	}
+
+	if len(subnetUUIDs) > len(profileNics) {
+		err := fmt.Errorf("vmProfile has %d NICs but %d subnets provided; cannot map vmProfileNicExtId",
+			len(profileNics), len(subnetUUIDs))
+		log.Info(err.Error())
+		setInfraFailure(rctx, capxmetrics.OpProfileNIC, createErrorFailureReason, err)
+		return nil, err
 	}
 
 	dpOffloadCompatible, err := r.resolveDpOffloadCompatibility(rctx, profileNics, subnetUUIDs, effectiveProject)
@@ -3661,18 +3660,16 @@ func (r *NutanixMachineReconciler) buildDeployNicsFromProfile(
 	nics := make([]vmmconfig.VmProfileDeployVmNic, 0, len(profileNics))
 	for idx, profileNic := range profileNics {
 		subnetUUID, hasSubnet := subnetByProfileNic[idx]
-		if !hasSubnet && profileNicIsVirtualEthernet(profileNic) {
+		if !hasSubnet {
 			// More virtual-Ethernet NICs than machine subnets: leave the extra profile NICs out.
 			continue
 		}
 
 		vmNic := vmmconfig.NewVmProfileDeployVmNic()
 		vmNic.VmProfileNicExtId = profileNic.ExtId
-		if hasSubnet {
-			subnetRef := vmmconfig.NewSubnetReference()
-			subnetRef.ExtId = ptr.To(subnetUUID)
-			vmNic.Subnet = subnetRef
-		}
+		subnetRef := vmmconfig.NewSubnetReference()
+		subnetRef.ExtId = ptr.To(subnetUUID)
+		vmNic.Subnet = subnetRef
 		nics = append(nics, *vmNic)
 	}
 
@@ -3694,19 +3691,45 @@ func (r *NutanixMachineReconciler) resolveDpOffloadCompatibility(
 	return services.GetSubnetsDpOffloadInfo(rctx.Context, rctx.ConvergedClient, subnetUUIDs, effectiveProject, rctx.PCVersion)
 }
 
-// profileNicIsDpOffload reports whether the VM profile NIC is a DP-offload NIC.
+const (
+	dpOffloadNicBackingObjectType       = "vmm.v4.ahv.config.VmProfileDpOffloadNicBackingInfo"
+	virtualEthernetNicBackingObjectType = "vmm.v4.ahv.config.VmProfileVirtualEthernetNicBackingInfo"
+)
+
+// validateProfileNicBacking fails terminally when a VM profile NIC has no backing
+// type or one other than virtual Ethernet or DP-offload, the only VM-profile NIC
+// backings in the Prism schema, instead of deploying it without a subnet.
+func validateProfileNicBacking(nic vmmconfig.VmProfileNic) error {
+	if profileNicTakesSubnet(nic) {
+		return nil
+	}
+	extID := ptr.Deref(nic.ExtId, "")
+	backingType := profileNicBackingObjectType(nic)
+	if backingType == "" {
+		return services.NewTerminalError(fmt.Sprintf("vmProfile NIC %s has no backing type", extID))
+	}
+	return services.NewTerminalError(fmt.Sprintf(
+		"vmProfile NIC %s has unsupported backing type %s; supported: %s",
+		extID, backingType, strings.Join([]string{
+			virtualEthernetNicBackingObjectType,
+			dpOffloadNicBackingObjectType,
+		}, ", "),
+	))
+}
+
+// profileNicIsDpOffload reports whether the VM profile NIC is a DP-offload NIC,
+// either as the typed SDK variant or by its Prism backing type string.
 func profileNicIsDpOffload(nic vmmconfig.VmProfileNic) bool {
-	_, isDpOffload := nic.GetBackingInfo().(vmmconfig.VmProfileDpOffloadNicBackingInfo)
-	return isDpOffload
+	return profileNicBackingObjectType(nic) == dpOffloadNicBackingObjectType
 }
 
 // profileNicBackingObjectType is the Prism backing type string for a VM-profile NIC.
-// DP-offload is a typed SDK variant. Virtual Ethernet and host-backed NICs (SR-IOV,
-// PCIe passthrough) are not typed in this SDK version, so this uses the discriminator
-// and, when GetBackingInfo returns the unknown-variant map, $objectType.
+// DP-offload is a typed SDK variant. Virtual Ethernet is not typed in this SDK
+// version, so this uses the discriminator and, when GetBackingInfo returns the
+// unknown-variant map, $objectType.
 func profileNicBackingObjectType(nic vmmconfig.VmProfileNic) string {
-	if profileNicIsDpOffload(nic) {
-		return "vmm.v4.ahv.config.VmProfileDpOffloadNicBackingInfo"
+	if _, ok := nic.GetBackingInfo().(vmmconfig.VmProfileDpOffloadNicBackingInfo); ok {
+		return dpOffloadNicBackingObjectType
 	}
 	if d := ptr.Deref(nic.BackingInfoItemDiscriminator_, ""); d != "" {
 		return d
@@ -3725,13 +3748,11 @@ func profileNicBackingObjectType(nic vmmconfig.VmProfileNic) string {
 // when the model is omitted on a virtual-Ethernet backing, not when backingInfo
 // is absent.
 func profileNicIsVirtualEthernet(nic vmmconfig.VmProfileNic) bool {
-	return strings.Contains(strings.ToLower(profileNicBackingObjectType(nic)), "virtualethernet")
+	return profileNicBackingObjectType(nic) == virtualEthernetNicBackingObjectType
 }
 
 // profileNicTakesSubnet is the allowlist of VM-profile NIC kinds that get a
-// subnet on deploy: DP-offload and recognized virtual Ethernet. SR-IOV, PCIe
-// passthrough (including ConnectX-7 InfiniBand), and unknown/missing backing
-// kinds get no subnet.
+// subnet on deploy: DP-offload and virtual Ethernet.
 func profileNicTakesSubnet(nic vmmconfig.VmProfileNic) bool {
 	return profileNicIsDpOffload(nic) || profileNicIsVirtualEthernet(nic)
 }
@@ -3744,7 +3765,6 @@ func profileNicTakesSubnet(nic vmmconfig.VmProfileNic) bool {
 //     NIC network info. Each takes the next subnet not used by a virtual-
 //     Ethernet NIC that is overlay or advanced VLAN, and otherwise reuses the
 //     first such subnet. Basic VLAN subnets are never assigned to a DP-offload NIC.
-//   - Any other backing (SR-IOV, PCIe passthrough / IB, unknown) gets no subnet.
 func assignSubnetsToProfileNics(
 	profileNics []vmmconfig.VmProfileNic,
 	subnetUUIDs []string,
@@ -3818,13 +3838,14 @@ func dpOffloadNoSubnetMessage(nicExtID string, subnetUUIDs []string, dpOffloadIn
 	if len(subnetUUIDs) == 0 {
 		return fmt.Sprintf("DP Offload NIC %s requires a subnet but the machine lists none (DP Offload NIC Network Info would be EMPTY)", nicExtID)
 	}
-	names := make([]string, len(subnetUUIDs))
+	subnets := make([]string, len(subnetUUIDs))
 	for i, subnetUUID := range subnetUUIDs {
-		names[i] = cmp.Or(dpOffloadInfo[subnetUUID].Name, subnetUUID)
+		info := dpOffloadInfo[subnetUUID]
+		subnets[i] = fmt.Sprintf("%s (%s)", cmp.Or(info.Name, subnetUUID), cmp.Or(info.Type, "unknown type"))
 	}
 	return fmt.Sprintf(
-		"DP Offload NIC %s requires an Overlay or Advanced VLAN subnet; none of the machine subnets qualify (basic VLAN): %s",
-		nicExtID, strings.Join(names, ", "),
+		"DP Offload NIC %s requires an Overlay or Advanced VLAN subnet; none of the machine subnets are Overlay or Advanced VLAN: %s",
+		nicExtID, strings.Join(subnets, ", "),
 	)
 }
 

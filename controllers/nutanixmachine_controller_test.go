@@ -6938,11 +6938,12 @@ func nicFromJSON(t *testing.T, raw string) vmmModels.VmProfileNic {
 
 func TestProfileNicTakesSubnet_fromDecodedJSON(t *testing.T) {
 	tests := []struct {
-		name      string
-		raw       string
-		wantTakes bool
-		wantVeth  bool
-		wantDp    bool
+		name       string
+		raw        string
+		wantTakes  bool
+		wantVeth   bool
+		wantDp     bool
+		wantErrMsg string
 	}{
 		{
 			name: "virtual Ethernet with omitted model",
@@ -6981,24 +6982,42 @@ func TestProfileNicTakesSubnet_fromDecodedJSON(t *testing.T) {
 			wantDp:    true,
 		},
 		{
-			name: "SR-IOV unknown variant",
+			name: "virtual Ethernet with only backingInfo $objectType",
 			raw: `{
-				"extId": "sriov-1",
-				"$backingInfoItemDiscriminator": "vmm.v4.ahv.config.VmProfileSriovNicBackingInfo",
-				"backingInfo": {"$objectType": "vmm.v4.ahv.config.VmProfileSriovNicBackingInfo"}
+				"extId": "nic-1",
+				"backingInfo": {"$objectType": "vmm.v4.ahv.config.VmProfileVirtualEthernetNicBackingInfo"}
 			}`,
+			wantTakes: true,
+			wantVeth:  true,
 		},
 		{
-			name: "PCIe passthrough unknown variant",
+			name: "DP-offload with only backingInfo $objectType",
 			raw: `{
-				"extId": "ib-1",
-				"$backingInfoItemDiscriminator": "vmm.v4.ahv.config.PciePassthroughNic",
-				"backingInfo": {"$objectType": "vmm.v4.ahv.config.PciePassthroughNic"}
+				"extId": "dp-1",
+				"backingInfo": {
+					"$objectType": "vmm.v4.ahv.config.VmProfileDpOffloadNicBackingInfo",
+					"nicProfileReference": {"extId": "np-1"}
+				}
 			}`,
+			wantTakes: true,
+			wantDp:    true,
 		},
 		{
-			name: "missing backingInfo",
-			raw:  `{"extId": "nic-1"}`,
+			name:       "unsupported backing type",
+			raw:        `{"extId": "nic-1", "backingInfo": {"$objectType": "vmm.v4.ahv.config.VmProfileSriovNicBackingInfo"}}`,
+			wantErrMsg: "vmProfile NIC nic-1 has unsupported backing type vmm.v4.ahv.config.VmProfileSriovNicBackingInfo",
+		},
+		{
+			name:       "missing backingInfo",
+			raw:        `{"extId": "nic-1"}`,
+			wantErrMsg: "vmProfile NIC nic-1 has no backing type",
+		},
+		{
+			// The SDK decodes an untyped backing as its only typed variant.
+			name:      "backingInfo without a type decodes as DP-offload",
+			raw:       `{"extId": "nic-1", "backingInfo": {}}`,
+			wantTakes: true,
+			wantDp:    true,
 		},
 	}
 	for _, tt := range tests {
@@ -7007,8 +7026,26 @@ func TestProfileNicTakesSubnet_fromDecodedJSON(t *testing.T) {
 			assert.Equal(t, tt.wantDp, profileNicIsDpOffload(nic))
 			assert.Equal(t, tt.wantVeth, profileNicIsVirtualEthernet(nic))
 			assert.Equal(t, tt.wantTakes, profileNicTakesSubnet(nic))
+			err := validateProfileNicBacking(nic)
+			if tt.wantErrMsg == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErrMsg)
+			assert.False(t, isRetryableAPIError(err))
 		})
 	}
+}
+
+func TestDpOffloadNoSubnetMessage(t *testing.T) {
+	msg := dpOffloadNoSubnetMessage("dp-1", []string{"pc", "redacted", "missing"}, map[string]services.SubnetDpOffloadInfo{
+		"pc":       {Name: "prism-central-network", Type: "VLAN, basic"},
+		"redacted": {Name: "hidden", Type: "unknown type $REDACTED"},
+	})
+	assert.Equal(t,
+		"DP Offload NIC dp-1 requires an Overlay or Advanced VLAN subnet; none of the machine subnets are Overlay or Advanced VLAN: "+
+			"prism-central-network (VLAN, basic), hidden (unknown type $REDACTED), missing (unknown type)",
+		msg)
 }
 
 func TestNutanixMachineReconciler_buildDeployNicsFromProfile(t *testing.T) {
@@ -7037,18 +7074,10 @@ func TestNutanixMachineReconciler_buildDeployNicsFromProfile(t *testing.T) {
 		require.NoError(t, nic.SetBackingInfo(*backing))
 		return *nic
 	}
-	sriovNic := func(extID string) vmmModels.VmProfileNic {
+	unknownBackingNic := func(extID string) vmmModels.VmProfileNic {
 		return nicFromJSON(t, fmt.Sprintf(`{
 			"extId": %q,
-			"$backingInfoItemDiscriminator": "vmm.v4.ahv.config.VmProfileSriovNicBackingInfo",
-			"backingInfo": {"$objectType": "vmm.v4.ahv.config.VmProfileSriovNicBackingInfo"}
-		}`, extID))
-	}
-	passthroughNic := func(extID string) vmmModels.VmProfileNic {
-		return nicFromJSON(t, fmt.Sprintf(`{
-			"extId": %q,
-			"$backingInfoItemDiscriminator": "vmm.v4.ahv.config.PciePassthroughNic",
-			"backingInfo": {"$objectType": "vmm.v4.ahv.config.PciePassthroughNic"}
+			"backingInfo": {"$objectType": "vmm.v4.ahv.config.VmProfileSomethingNewBackingInfo"}
 		}`, extID))
 	}
 	emptyBackingNic := func(extID string) vmmModels.VmProfileNic {
@@ -7185,28 +7214,10 @@ func TestNutanixMachineReconciler_buildDeployNicsFromProfile(t *testing.T) {
 			},
 		},
 		{
-			name:        "deploys an SR-IOV NIC without a subnet",
-			profile:     profileWith(regularNic("nic-1"), sriovNic("sriov-1")),
-			subnetUUIDs: []string{"subnet-1"},
-			want:        []deployNic{{"nic-1", "subnet-1"}, {"sriov-1", ""}},
-		},
-		{
 			name:        "fails when there are more subnets than profile NICs",
 			profile:     profileWith(regularNic("nic-1"), dpOffloadNic("dp-1")),
 			subnetUUIDs: []string{"subnet-1", "subnet-2", "subnet-3"},
-			wantErr:     "vmProfile has 2 NICs that take a subnet (2 total) but 3 subnets provided",
-		},
-		{
-			name:        "does not count SR-IOV NICs toward the subnet limit",
-			profile:     profileWith(regularNic("nic-1"), sriovNic("sriov-1"), sriovNic("sriov-2")),
-			subnetUUIDs: []string{"subnet-1", "subnet-2"},
-			wantErr:     "vmProfile has 1 NICs that take a subnet (3 total) but 2 subnets provided",
-		},
-		{
-			name:        "accepts one subnet for one virtual-Ethernet plus one SR-IOV NIC",
-			profile:     profileWith(regularNic("nic-1"), sriovNic("sriov-1")),
-			subnetUUIDs: []string{"subnet-1"},
-			want:        []deployNic{{"nic-1", "subnet-1"}, {"sriov-1", ""}},
+			wantErr:     "vmProfile has 2 NICs but 3 subnets provided",
 		},
 		{
 			name:        "E1000 virtual-Ethernet NIC takes a subnet",
@@ -7215,22 +7226,16 @@ func TestNutanixMachineReconciler_buildDeployNicsFromProfile(t *testing.T) {
 			want:        []deployNic{{"nic-1", "subnet-1"}},
 		},
 		{
-			name:        "PCIe passthrough NIC gets no subnet and does not count toward the limit",
-			profile:     profileWith(regularNic("nic-1"), passthroughNic("ib-1")),
-			subnetUUIDs: []string{"subnet-1", "subnet-2"},
-			wantErr:     "vmProfile has 1 NICs that take a subnet (2 total) but 2 subnets provided",
-		},
-		{
-			name:        "deploys a PCIe passthrough NIC without a subnet",
-			profile:     profileWith(regularNic("nic-1"), passthroughNic("ib-1")),
-			subnetUUIDs: []string{"subnet-1"},
-			want:        []deployNic{{"nic-1", "subnet-1"}, {"ib-1", ""}},
-		},
-		{
-			name:        "NIC with no backing is not treated as virtual Ethernet",
+			name:        "fails terminally when a NIC has no backing",
 			profile:     profileWith(emptyBackingNic("nic-1"), regularNic("nic-2")),
 			subnetUUIDs: []string{"subnet-1"},
-			want:        []deployNic{{"nic-1", ""}, {"nic-2", "subnet-1"}},
+			wantErr:     "vmProfile NIC nic-1 has no backing type",
+		},
+		{
+			name:        "fails terminally when a NIC has an unknown backing type",
+			profile:     profileWith(regularNic("nic-1"), unknownBackingNic("nic-2")),
+			subnetUUIDs: []string{"subnet-1"},
+			wantErr:     "vmProfile NIC nic-2 has unsupported backing type vmm.v4.ahv.config.VmProfileSomethingNewBackingInfo",
 		},
 		{
 			name:        "fails when a DP-offload NIC has no extId",
@@ -7336,7 +7341,7 @@ func TestNutanixMachineReconciler_buildDeployNicsFromProfile(t *testing.T) {
 		_, err := (&NutanixMachineReconciler{}).buildDeployNicsFromProfile(
 			rctx, "test-vm", []string{"pc"}, profileWith(regularNic("nic-1"), dpOffloadNic("dp-1")), nil)
 		require.ErrorContains(t, err, "requires an Overlay or Advanced VLAN subnet")
-		require.ErrorContains(t, err, "prism-central-network")
+		require.ErrorContains(t, err, "prism-central-network (VLAN, basic)")
 		assert.NotNil(t, rctx.NutanixMachine.Status.FailureReason)
 		assert.False(t, isRetryableAPIError(err))
 	})

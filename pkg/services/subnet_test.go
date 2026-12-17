@@ -444,6 +444,30 @@ func TestSubnetSupportsDpOffload(t *testing.T) {
 	}
 }
 
+func TestSubnetTypeDescription(t *testing.T) {
+	vlan := subnetModels.SUBNETTYPE_VLAN
+	overlay := subnetModels.SUBNETTYPE_OVERLAY
+	unknown := subnetModels.SUBNETTYPE_UNKNOWN
+
+	tests := []struct {
+		name string
+		in   *subnetModels.Subnet
+		want string
+	}{
+		{name: "nil subnet", in: nil, want: "unknown type"},
+		{name: "missing type", in: &subnetModels.Subnet{}, want: "unknown type"},
+		{name: "overlay", in: &subnetModels.Subnet{SubnetType: &overlay}, want: "OVERLAY"},
+		{name: "advanced vlan", in: &subnetModels.Subnet{SubnetType: &vlan, IsAdvancedNetworking: ptr.To(true)}, want: "VLAN, advanced"},
+		{name: "basic vlan", in: &subnetModels.Subnet{SubnetType: &vlan}, want: "VLAN, basic"},
+		{name: "unknown enum", in: &subnetModels.Subnet{SubnetType: &unknown}, want: "unknown type $UNKNOWN"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, subnetTypeDescription(tt.in))
+		})
+	}
+}
+
 func TestGetSubnetsDpOffloadInfo(t *testing.T) {
 	ctx := context.Background()
 	overlay := subnetModels.SUBNETTYPE_OVERLAY
@@ -466,7 +490,7 @@ func TestGetSubnetsDpOffloadInfo(t *testing.T) {
 		got, err := GetSubnetsDpOffloadInfo(ctx, client.Client, []string{"subnet-1", "subnet-1"}, nil, "")
 		require.NoError(t, err)
 		require.Equal(t, map[string]SubnetDpOffloadInfo{
-			"subnet-1": {Name: "uvm_network", Compatible: true},
+			"subnet-1": {Name: "uvm_network", Type: "OVERLAY", Compatible: true},
 		}, got)
 	})
 

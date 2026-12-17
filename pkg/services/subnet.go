@@ -90,9 +90,29 @@ func SubnetSupportsDpOffload(subnet *subnetModels.Subnet) bool {
 	}
 }
 
+// subnetTypeDescription is the subnet type shown in DP-offload errors, e.g.
+// "OVERLAY", "VLAN, advanced", "VLAN, basic" or "unknown type".
+func subnetTypeDescription(subnet *subnetModels.Subnet) string {
+	if subnet == nil || subnet.SubnetType == nil {
+		return "unknown type"
+	}
+	switch name := subnet.SubnetType.GetName(); name {
+	case subnetTypeOverlay:
+		return name
+	case subnetTypeVLAN:
+		if ptr.Deref(subnet.IsAdvancedNetworking, false) {
+			return name + ", advanced"
+		}
+		return name + ", basic"
+	default:
+		return "unknown type " + name
+	}
+}
+
 // SubnetDpOffloadInfo describes whether a resolved subnet can back a DP-offload NIC.
 type SubnetDpOffloadInfo struct {
 	Name       string
+	Type       string
 	Compatible bool
 }
 
@@ -121,7 +141,11 @@ func GetSubnetsDpOffloadInfo(
 		if ptr.Deref(subnet.Name, "") != "" {
 			name = *subnet.Name
 		}
-		info[subnetUUID] = SubnetDpOffloadInfo{Name: name, Compatible: SubnetSupportsDpOffload(subnet)}
+		info[subnetUUID] = SubnetDpOffloadInfo{
+			Name:       name,
+			Type:       subnetTypeDescription(subnet),
+			Compatible: SubnetSupportsDpOffload(subnet),
+		}
 	}
 	return info, nil
 }
