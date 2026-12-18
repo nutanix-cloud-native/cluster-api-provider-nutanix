@@ -3773,6 +3773,9 @@ func (r *NutanixMachineReconciler) powerOnVM(rctx *nctx.MachineContext, vmUUID, 
 	if err := errIfGPUWaitBackoffActive(rctx); err != nil {
 		return nil, err
 	}
+	if err := errIfPowerOnCapacityBackoffActive(rctx); err != nil {
+		return nil, err
+	}
 
 	log.Info(fmt.Sprintf("Powering on VM %s", vmName))
 	powerOnTask, err := convergedClient.VMs.PowerOnVM(ctx, vmUUID)
@@ -3792,6 +3795,9 @@ func (r *NutanixMachineReconciler) powerOnVM(rctx *nctx.MachineContext, vmUUID, 
 	}
 	if clearErr := r.clearGPUWaitAnnotations(rctx); clearErr != nil {
 		log.Error(clearErr, "failed to clear GPU wait annotations after VM power on")
+	}
+	if clearErr := r.clearPowerOnCapacityAnnotations(rctx); clearErr != nil {
+		log.Error(clearErr, "failed to clear power-on capacity annotations after VM power on")
 	}
 	capxmetrics.Default().ObservePrismTask(capxmetrics.ResourceNutanixMachine, capxmetrics.OpPowerOn, capxmetrics.StateSucceeded, waited, true)
 	recordInfraSuccess(capxmetrics.OpPowerOn)
@@ -3816,18 +3822,115 @@ func isGPUShortage(rctx *nctx.MachineContext, err error) bool {
 	return len(rctx.NutanixMachine.Spec.GPUs) > 0 && services.IsGPUInsufficientResources(err)
 }
 
-// powerOnFailure turns a GPU shortage into the #826 GPU wait, and otherwise sets
-// PowerOnError for non-retryable errors.
+// powerOnFailure turns a GPU shortage into the #826 GPU wait, a capacity /
+// scheduling shortage into the power-on capacity budget, and otherwise sets
+// PowerOnError for non-retryable errors. Other retriable errors (etag, timeout)
+// stay uncapped.
 func (r *NutanixMachineReconciler) powerOnFailure(rctx *nctx.MachineContext, errMsg, err error) error {
 	if isGPUShortage(rctx, err) {
 		return r.recoverNoAvailableGPUs(rctx, fmt.Errorf("%w: %w", services.ErrNoAvailableGPUs, errMsg), powerOnErrorFailureReason, false)
 	}
 	if !isRetryableAPIError(err) {
 		setInfraFailure(rctx, capxmetrics.OpPowerOn, powerOnErrorFailureReason, errMsg)
-	} else {
-		noteInfraAttempt(rctx, capxmetrics.OpPowerOn, errMsg, false)
+		return errMsg
 	}
+	if services.IsCapacityShortage(err) {
+		return r.recoverStickyFailedPowerOn(rctx, errMsg)
+	}
+	noteInfraAttempt(rctx, capxmetrics.OpPowerOn, errMsg, false)
 	return errMsg
+}
+
+// recoverStickyFailedPowerOn arms a durable power-on backoff after a confirmed
+// Prism capacity/scheduling shortage. The fourth observation sets PowerOnError
+// and does not schedule another wait. Separate from the GPU wait and create budgets.
+func (r *NutanixMachineReconciler) recoverStickyFailedPowerOn(rctx *nctx.MachineContext, powerOnErr error) error {
+	log := ctrl.LoggerFrom(rctx.Context)
+	failureCount := powerOnCapacityFailureCount(rctx.NutanixMachine) + 1
+
+	if failureCount >= maxPowerOnCapacityAttempts {
+		if persistErr := r.persistPowerOnCapacityBackoff(rctx, nil, failureCount); persistErr != nil {
+			return fmt.Errorf("failed to persist power-on capacity failure count: %w (power-on error: %v)", persistErr, powerOnErr)
+		}
+		terminalErr := fmt.Errorf("prism VM power on failed due to capacity shortage %d times; not retrying: %w", failureCount, powerOnErr)
+		setInfraFailure(rctx, capxmetrics.OpPowerOn, powerOnErrorFailureReason, terminalErr)
+		log.Info("Power-on capacity retries exhausted; set failureReason",
+			"attempts", failureCount,
+			"failureReason", powerOnErrorFailureReason)
+		return terminalErr
+	}
+
+	retryAt := nowFunc().Add(powerOnCapacityRetryAfter)
+	if persistErr := r.persistPowerOnCapacityBackoff(rctx, &retryAt, failureCount); persistErr != nil {
+		return fmt.Errorf("failed to persist power-on capacity backoff: %w (power-on error: %v)", persistErr, powerOnErr)
+	}
+	log.Info("Armed power-on capacity backoff after Prism shortage; will retry",
+		"attempt", failureCount,
+		"maxAttempts", maxPowerOnCapacityAttempts,
+		"retryAfter", powerOnCapacityRetryAfter.String(),
+		"retryAt", retryAt.UTC().Format(time.RFC3339))
+	noteInfraAttempt(rctx, capxmetrics.OpPowerOn, powerOnErr, false)
+	return &delayedReconcileError{after: powerOnCapacityRetryAfter, err: powerOnErr}
+}
+
+// persistPowerOnCapacityBackoff records a power-on capacity/scheduling shortage.
+// retryAt nil means retries are exhausted (clear retry-after, keep the count).
+func (r *NutanixMachineReconciler) persistPowerOnCapacityBackoff(rctx *nctx.MachineContext, retryAt *time.Time, failureCount int) error {
+	apply := func(machine *infrav1.NutanixMachine) {
+		if machine.Annotations == nil {
+			machine.Annotations = map[string]string{}
+		}
+		machine.Annotations[VMPowerOnCapacityFailureCountAnnotation] = strconv.Itoa(failureCount)
+		if retryAt != nil {
+			machine.Annotations[VMPowerOnCapacityRetryAfterAnnotation] = retryAt.UTC().Format(time.RFC3339)
+		} else {
+			delete(machine.Annotations, VMPowerOnCapacityRetryAfterAnnotation)
+		}
+	}
+
+	patched := rctx.NutanixMachine.DeepCopy()
+	apply(patched)
+	if err := r.Patch(rctx.Context, patched, client.MergeFrom(rctx.NutanixMachine)); err != nil {
+		return err
+	}
+	apply(rctx.NutanixMachine)
+	return nil
+}
+
+// clearPowerOnCapacityAnnotations removes power-on capacity backoff/count after
+// the VM powers on successfully.
+func (r *NutanixMachineReconciler) clearPowerOnCapacityAnnotations(rctx *nctx.MachineContext) error {
+	if rctx.NutanixMachine.Annotations[VMPowerOnCapacityRetryAfterAnnotation] == "" &&
+		rctx.NutanixMachine.Annotations[VMPowerOnCapacityFailureCountAnnotation] == "" {
+		return nil
+	}
+
+	patched := rctx.NutanixMachine.DeepCopy()
+	delete(patched.Annotations, VMPowerOnCapacityRetryAfterAnnotation)
+	delete(patched.Annotations, VMPowerOnCapacityFailureCountAnnotation)
+	if err := r.Patch(rctx.Context, patched, client.MergeFrom(rctx.NutanixMachine)); err != nil {
+		return err
+	}
+	delete(rctx.NutanixMachine.Annotations, VMPowerOnCapacityRetryAfterAnnotation)
+	delete(rctx.NutanixMachine.Annotations, VMPowerOnCapacityFailureCountAnnotation)
+	return nil
+}
+
+// errIfPowerOnCapacityBackoffActive returns a delayed reconcile error when a
+// previous power-on capacity shortage is still within its backoff window.
+func errIfPowerOnCapacityBackoffActive(rctx *nctx.MachineContext) error {
+	remaining, ok := remainingPowerOnCapacityBackoff(rctx.NutanixMachine, nowFunc())
+	if !ok {
+		return nil
+	}
+	log := ctrl.LoggerFrom(rctx.Context)
+	log.Info("Power-on capacity backoff in effect; skipping Prism PowerOn",
+		"remaining", remaining.String(),
+		"retryAt", rctx.NutanixMachine.Annotations[VMPowerOnCapacityRetryAfterAnnotation])
+	return &delayedReconcileError{
+		after: remaining,
+		err:   fmt.Errorf("waiting %s before retrying VM power on after previous capacity shortage", remaining.Round(time.Second)),
+	}
 }
 
 func (r *NutanixMachineReconciler) addGuestCustomizationToVM(rctx *nctx.MachineContext, vm *vmmconfig.Vm) error {

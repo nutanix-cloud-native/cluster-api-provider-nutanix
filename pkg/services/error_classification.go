@@ -526,6 +526,20 @@ func IsAcceptedError(err error) bool {
 // device, so callers must only treat it as a GPU shortage for VMs that request GPUs.
 var gpuShortageCodes = map[string]bool{"VMM-30804": true, "VMM-31304": true}
 
+// capacityShortageCodes are Prism VMM codes that mean the cluster cannot place or
+// power the VM right now (hosts/clusters/resources/GPUs busy or short). Callers
+// can retry with a bounded budget. GPU-spec machines should prefer
+// IsGPUInsufficientResources for VMM-30804/VMM-31304 so they use the GPU wait path.
+var capacityShortageCodes = map[string]bool{
+	"VMM-30118": true, "VMM-30128": true, "VMM-30129": true, // INSUFFICIENT_RESOURCES_ERROR
+	"VMM-31304": true, "VMM-31306": true, // RESOURCE_SHORTAGE_ERROR
+	"VMM-34400": true, "VMM-34401": true, "VMM-34402": true, "VMM-34403": true, "VMM-34404": true,
+	"VMM-34416": true, "VMM-34417": true,
+	"VMM-34418": true, // NO_SCHEDULABLE_HOST_ERROR
+	"VMM-30132": true, "VMM-34405": true, "VMM-34406": true, // NO_SUITABLE_CLUSTER_ERROR
+	"VMM-30804": true, // VM_GPU_INSUFFICIENT_RESOURCES_ERROR
+}
+
 // IsGPUInsufficientResources reports whether a VM create or power-on failed
 // because no matching GPU was free, so callers can wait for one (as for
 // ErrNoAvailableGPUs) instead of failing terminally. Any other terminal code
@@ -545,6 +559,21 @@ func IsGPUInsufficientResources(err error) bool {
 		}
 	}
 	return found
+}
+
+// IsCapacityShortage reports whether err is a Prism capacity/scheduling shortage
+// that may succeed later (hosts free up, other VMs power off, etc.). It does not
+// replace IsGPUInsufficientResources for GPU-spec machines.
+func IsCapacityShortage(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, m := range prismCodes(err) {
+		if capacityShortageCodes[m.Code] {
+			return true
+		}
+	}
+	return false
 }
 
 func prismCodes(err error) []converged.PrismMessage {
