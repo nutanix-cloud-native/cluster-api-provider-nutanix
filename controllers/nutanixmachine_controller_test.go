@@ -4700,6 +4700,10 @@ func TestNutanixMachineReconciler_powerOnVM_classifiesFailedSubtasks(t *testing.
 		powerOnTask = "power-on-task"
 	)
 	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	oldNow := nowFunc
+	nowFunc = func() time.Time { return fixedNow }
+	t.Cleanup(func() { nowFunc = oldNow })
 
 	run := func(t *testing.T, childCode string) (*nctx.MachineContext, error) {
 		t.Helper()
@@ -4726,12 +4730,13 @@ func TestNutanixMachineReconciler_powerOnVM_classifiesFailedSubtasks(t *testing.
 			mockConvergedClient.MockTasks.EXPECT().List(gomock.Not(ctx), gomock.Any()).Return([]prismModels.Task{}, nil),
 		)
 
+		ntnxMachine := &infrav1.NutanixMachine{ObjectMeta: metav1.ObjectMeta{Name: vmName, Namespace: "default"}}
 		rctx := &nctx.MachineContext{
 			Context:         ctx,
-			NutanixMachine:  &infrav1.NutanixMachine{ObjectMeta: metav1.ObjectMeta{Name: vmName, Namespace: "default"}},
+			NutanixMachine:  ntnxMachine,
 			ConvergedClient: mockConvergedClient.Client,
 		}
-		_, err := (&NutanixMachineReconciler{}).powerOnVM(rctx, vmUUID, vmName, nil)
+		_, err := (&NutanixMachineReconciler{Client: newGetOrCreateVMFakeClient(t, ntnxMachine)}).powerOnVM(rctx, vmUUID, vmName, nil)
 		return rctx, err
 	}
 
@@ -4747,12 +4752,178 @@ func TestNutanixMachineReconciler_powerOnVM_classifiesFailedSubtasks(t *testing.
 		rctx, err := run(t, "VMM-10011")
 		require.Error(t, err)
 		assert.Nil(t, rctx.NutanixMachine.Status.FailureReason)
+		assert.NotContains(t, rctx.NutanixMachine.Annotations, VMPowerOnCapacityFailureCountAnnotation)
 	})
 
-	t.Run("child VMM-34418 leaves failureReason unset", func(t *testing.T) {
+	t.Run("child VMM-34418 arms the power-on capacity budget", func(t *testing.T) {
 		rctx, err := run(t, "VMM-34418")
 		require.Error(t, err)
+		after, ok := requeueAfterFromError(err)
+		require.True(t, ok)
+		assert.Equal(t, powerOnCapacityRetryAfter, after)
 		assert.Nil(t, rctx.NutanixMachine.Status.FailureReason)
+		assert.Equal(t, "1", rctx.NutanixMachine.Annotations[VMPowerOnCapacityFailureCountAnnotation])
+		assert.Equal(t, fixedNow.Add(powerOnCapacityRetryAfter).UTC().Format(time.RFC3339),
+			rctx.NutanixMachine.Annotations[VMPowerOnCapacityRetryAfterAnnotation])
+		assert.NotContains(t, rctx.NutanixMachine.Annotations, GPUWaitFailureCountAnnotation)
+	})
+}
+
+func TestNutanixMachineReconciler_powerOnVM_capacityBudget(t *testing.T) {
+	const (
+		vmName = "test-vm"
+		vmUUID = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+	)
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	oldNow := nowFunc
+	nowFunc = func() time.Time { return fixedNow }
+	t.Cleanup(func() { nowFunc = oldNow })
+
+	newRctx := func(t *testing.T, ctrl *gomock.Controller, annotations map[string]string) (*MockConvergedClientWrapper, *nctx.MachineContext, *NutanixMachineReconciler) {
+		t.Helper()
+		mockConvergedClient := NewMockConvergedClient(ctrl)
+		ntnxMachine := &infrav1.NutanixMachine{
+			ObjectMeta: metav1.ObjectMeta{Name: vmName, Namespace: "default", Annotations: annotations},
+		}
+		fakeClient := newGetOrCreateVMFakeClient(t, ntnxMachine)
+		rctx := &nctx.MachineContext{
+			Context:         ctx,
+			NutanixMachine:  ntnxMachine,
+			ConvergedClient: mockConvergedClient.Client,
+		}
+		return mockConvergedClient, rctx, &NutanixMachineReconciler{Client: fakeClient}
+	}
+
+	expectCapacityPowerOnFailure := func(t *testing.T, ctrl *gomock.Controller, mockConvergedClient *MockConvergedClientWrapper, code string) {
+		t.Helper()
+		op := mockconverged.NewMockOperation[vmmModels.Vm](ctrl)
+		op.EXPECT().UUID().Return("power-on-task").AnyTimes()
+		op.EXPECT().Status().Return(converged.TaskStatusFailed).AnyTimes()
+		op.EXPECT().Wait(ctx).Return(nil, &converged.TaskFailedError{
+			TaskUUID: "power-on-task",
+			Messages: []converged.PrismMessage{{Code: code, Message: "no schedulable host"}},
+		})
+		mockConvergedClient.MockVMs.EXPECT().PowerOnVM(ctx, vmUUID).Return(op, nil)
+		mockConvergedClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{}, nil).AnyTimes()
+	}
+
+	t.Run("VMM-34418 arms backoff without PowerOnError", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		mockConvergedClient, rctx, reconciler := newRctx(t, ctrl, nil)
+		expectCapacityPowerOnFailure(t, ctrl, mockConvergedClient, "VMM-34418")
+
+		_, err := reconciler.powerOnVM(rctx, vmUUID, vmName, nil)
+		require.Error(t, err)
+		after, ok := requeueAfterFromError(err)
+		require.True(t, ok)
+		assert.Equal(t, powerOnCapacityRetryAfter, after)
+		assert.Nil(t, rctx.NutanixMachine.Status.FailureReason)
+		assert.Equal(t, "1", rctx.NutanixMachine.Annotations[VMPowerOnCapacityFailureCountAnnotation])
+		assert.Equal(t, fixedNow.Add(powerOnCapacityRetryAfter).UTC().Format(time.RFC3339),
+			rctx.NutanixMachine.Annotations[VMPowerOnCapacityRetryAfterAnnotation])
+		assert.ErrorContains(t, err, "capacity shortage (attempt 1/4)")
+		cond := v1beta1conditions.Get(rctx.NutanixMachine, infrav1.VMProvisionedCondition)
+		require.NotNil(t, cond)
+		assert.Equal(t, infrav1.PowerOnCapacityShortage, cond.Reason)
+		assert.Contains(t, cond.Message, "attempt 1/4")
+		assert.Contains(t, cond.Message, powerOnCapacityRetryAfter.String())
+	})
+
+	t.Run("GPU-spec machine with a non-GPU capacity code uses the capacity budget", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		mockConvergedClient, rctx, reconciler := newRctx(t, ctrl, nil)
+		rctx.NutanixMachine.Spec.GPUs = []infrav1.NutanixGPU{{Type: infrav1.NutanixGPUIdentifierDeviceID, DeviceID: ptr.To(int64(8757))}}
+		expectCapacityPowerOnFailure(t, ctrl, mockConvergedClient, "VMM-34418")
+
+		_, err := reconciler.powerOnVM(rctx, vmUUID, vmName, nil)
+		require.Error(t, err)
+		after, ok := requeueAfterFromError(err)
+		require.True(t, ok)
+		assert.Equal(t, powerOnCapacityRetryAfter, after)
+		assert.Equal(t, "1", rctx.NutanixMachine.Annotations[VMPowerOnCapacityFailureCountAnnotation])
+		assert.NotContains(t, rctx.NutanixMachine.Annotations, GPUWaitFailureCountAnnotation)
+	})
+
+	t.Run("failed backoff patch returns a non-delayed error and leaves failureReason unset", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		mockConvergedClient := NewMockConvergedClient(ctrl)
+		rctx := &nctx.MachineContext{
+			Context:         ctx,
+			NutanixMachine:  &infrav1.NutanixMachine{ObjectMeta: metav1.ObjectMeta{Name: vmName, Namespace: "default"}},
+			ConvergedClient: mockConvergedClient.Client,
+		}
+		// The fake client has no NutanixMachine, so the backoff Patch fails.
+		reconciler := &NutanixMachineReconciler{Client: newGetOrCreateVMFakeClient(t, &infrav1.NutanixMachine{
+			ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "default"},
+		})}
+		expectCapacityPowerOnFailure(t, ctrl, mockConvergedClient, "VMM-34418")
+
+		_, err := reconciler.powerOnVM(rctx, vmUUID, vmName, nil)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "failed to persist power-on capacity backoff")
+		_, ok := requeueAfterFromError(err)
+		assert.False(t, ok)
+		assert.Nil(t, rctx.NutanixMachine.Status.FailureReason)
+		assert.NotContains(t, rctx.NutanixMachine.Annotations, VMPowerOnCapacityFailureCountAnnotation)
+	})
+
+	t.Run("last capacity attempt sets PowerOnError", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		mockConvergedClient, rctx, reconciler := newRctx(t, ctrl, map[string]string{
+			VMPowerOnCapacityFailureCountAnnotation: strconv.Itoa(maxPowerOnCapacityAttempts - 1),
+		})
+		expectCapacityPowerOnFailure(t, ctrl, mockConvergedClient, "VMM-34418")
+
+		_, err := reconciler.powerOnVM(rctx, vmUUID, vmName, nil)
+		require.Error(t, err)
+		_, ok := requeueAfterFromError(err)
+		assert.False(t, ok)
+		require.NotNil(t, rctx.NutanixMachine.Status.FailureReason)
+		assert.Equal(t, powerOnErrorFailureReason, *rctx.NutanixMachine.Status.FailureReason)
+		assert.Equal(t, strconv.Itoa(maxPowerOnCapacityAttempts), rctx.NutanixMachine.Annotations[VMPowerOnCapacityFailureCountAnnotation])
+		assert.NotContains(t, rctx.NutanixMachine.Annotations, VMPowerOnCapacityRetryAfterAnnotation)
+		cond := v1beta1conditions.Get(rctx.NutanixMachine, infrav1.VMProvisionedCondition)
+		require.NotNil(t, cond)
+		assert.Equal(t, infrav1.PowerOnCapacityShortage, cond.Reason)
+		assert.Contains(t, cond.Message, "not retrying")
+	})
+
+	t.Run("skips Prism while capacity backoff is active", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		_, rctx, reconciler := newRctx(t, ctrl, map[string]string{
+			VMPowerOnCapacityFailureCountAnnotation: "1",
+			VMPowerOnCapacityRetryAfterAnnotation:   fixedNow.Add(time.Minute).Format(time.RFC3339),
+		})
+
+		_, err := reconciler.powerOnVM(rctx, vmUUID, vmName, nil)
+		require.Error(t, err)
+		after, ok := requeueAfterFromError(err)
+		require.True(t, ok)
+		assert.Equal(t, time.Minute, after)
+	})
+
+	t.Run("success clears the capacity budget", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		mockConvergedClient, rctx, reconciler := newRctx(t, ctrl, map[string]string{
+			VMPowerOnCapacityFailureCountAnnotation: "2",
+			VMPowerOnCapacityRetryAfterAnnotation:   fixedNow.Add(-time.Minute).Format(time.RFC3339),
+		})
+		op := mockconverged.NewMockOperation[vmmModels.Vm](ctrl)
+		op.EXPECT().Wait(ctx).Return(nil, nil)
+		mockConvergedClient.MockVMs.EXPECT().PowerOnVM(ctx, vmUUID).Return(op, nil)
+		mockConvergedClient.MockVMs.EXPECT().Get(ctx, vmUUID).Return(&vmmModels.Vm{ExtId: ptr.To(vmUUID)}, nil)
+
+		_, err := reconciler.powerOnVM(rctx, vmUUID, vmName, nil)
+		require.NoError(t, err)
+		assert.NotContains(t, rctx.NutanixMachine.Annotations, VMPowerOnCapacityFailureCountAnnotation)
+		assert.NotContains(t, rctx.NutanixMachine.Annotations, VMPowerOnCapacityRetryAfterAnnotation)
 	})
 }
 
@@ -6035,7 +6206,7 @@ func TestNutanixMachineReconciler_gpuTakenAfterList(t *testing.T) {
 		assert.Equal(t, "1", rctx.NutanixMachine.Annotations[GPUWaitFailureCountAnnotation])
 	})
 
-	t.Run("power-on task VMM-31304 without GPUs in the spec leaves failureReason unset", func(t *testing.T) {
+	t.Run("power-on task VMM-31304 without GPUs in the spec arms the capacity budget", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 		mockConvergedClient, rctx, reconciler, _ := newRctx(t, ctrl, nil)
@@ -6044,11 +6215,14 @@ func TestNutanixMachineReconciler_gpuTakenAfterList(t *testing.T) {
 
 		_, err := reconciler.powerOnVM(rctx, vmUUID, vmName, nil)
 		require.Error(t, err)
-		_, ok := requeueAfterFromError(err)
-		assert.False(t, ok)
+		after, ok := requeueAfterFromError(err)
+		require.True(t, ok)
+		assert.Equal(t, powerOnCapacityRetryAfter, after)
 		assert.Nil(t, rctx.NutanixMachine.Status.FailureReason)
-		// Not a GPU-spec machine, so no GPU wait; VMM-31304 is still retriable.
+		// Not a GPU-spec machine, so no GPU wait; capacity budget is used instead.
 		assert.NotContains(t, rctx.NutanixMachine.Annotations, GPUWaitFailureCountAnnotation)
+		assert.Equal(t, "1", rctx.NutanixMachine.Annotations[VMPowerOnCapacityFailureCountAnnotation])
+		assert.Empty(t, rctx.NutanixMachine.Annotations[VMCreateFailureCountAnnotation], "capacity power-on does not use the create budget")
 	})
 
 	t.Run("power-on VMM-30804 on the last GPU attempt sets PowerOnError", func(t *testing.T) {
