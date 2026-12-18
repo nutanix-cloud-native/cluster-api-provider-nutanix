@@ -4489,7 +4489,7 @@ func TestNutanixMachineReconciler_adoptVMAfterFailedCreate(t *testing.T) {
 				Messages: []converged.PrismMessage{{Code: "VMM-10011"}},
 			},
 			Parent:   []converged.PrismMessage{{Code: "VMM-10011"}},
-			Children: []converged.PrismMessage{{Code: "VMM-34418"}},
+			Children: []converged.PrismMessage{{Code: "VMM-30102"}},
 		}
 		rctx := newCtx(mockConvergedClient.Client)
 		reconciler := &NutanixMachineReconciler{}
@@ -4647,7 +4647,7 @@ func TestNutanixMachineReconciler_getOrCreateVM_classifiedCreateFailures(t *test
 		assert.Equal(t, createErrorFailureReason, *rctx.NutanixMachine.Status.FailureReason)
 	})
 
-	t.Run("child VMM-34418 sets failureReason without arming the create backoff", func(t *testing.T) {
+	t.Run("child VMM-30102 sets failureReason without arming the create backoff", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 		mockConvergedClient, rctx, reconciler, fakeClient := setup(t, ctrl)
@@ -4669,7 +4669,7 @@ func TestNutanixMachineReconciler_getOrCreateVM_classifiedCreateFailures(t *test
 				ExtId:                ptr.To("child-place-vm"),
 				Status:               &failedStatus,
 				OperationDescription: ptr.To("Place VM"),
-				ErrorMessages:        []prismErrors.AppMessage{{Code: ptr.To("VMM-34418"), Message: ptr.To("no schedulable host")}},
+				ErrorMessages:        []prismErrors.AppMessage{{Code: ptr.To("VMM-30102"), Message: ptr.To("invalid argument")}},
 			}}, nil),
 			mockConvergedClient.MockTasks.EXPECT().List(gomock.Not(ctx), gomock.Any()).Return([]prismModels.Task{}, nil),
 		)
@@ -4677,7 +4677,7 @@ func TestNutanixMachineReconciler_getOrCreateVM_classifiedCreateFailures(t *test
 		vm, err := run(reconciler, rctx)
 		require.Error(t, err)
 		assert.Nil(t, vm)
-		assert.ErrorContains(t, err, "no schedulable host")
+		assert.ErrorContains(t, err, "invalid argument")
 		require.NotNil(t, rctx.NutanixMachine.Status.FailureReason)
 		assert.Equal(t, createErrorFailureReason, *rctx.NutanixMachine.Status.FailureReason)
 		assert.Empty(t, rctx.NutanixMachine.Annotations[VMCreateRetryAfterAnnotation])
@@ -4735,8 +4735,8 @@ func TestNutanixMachineReconciler_powerOnVM_classifiesFailedSubtasks(t *testing.
 		return rctx, err
 	}
 
-	t.Run("child VMM-34418 sets PowerOnError", func(t *testing.T) {
-		rctx, err := run(t, "VMM-34418")
+	t.Run("child VMM-30102 sets PowerOnError", func(t *testing.T) {
+		rctx, err := run(t, "VMM-30102")
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "child failure")
 		require.NotNil(t, rctx.NutanixMachine.Status.FailureReason)
@@ -4745,6 +4745,12 @@ func TestNutanixMachineReconciler_powerOnVM_classifiesFailedSubtasks(t *testing.
 
 	t.Run("retriable child code leaves failureReason unset", func(t *testing.T) {
 		rctx, err := run(t, "VMM-10011")
+		require.Error(t, err)
+		assert.Nil(t, rctx.NutanixMachine.Status.FailureReason)
+	})
+
+	t.Run("child VMM-34418 leaves failureReason unset", func(t *testing.T) {
+		rctx, err := run(t, "VMM-34418")
 		require.Error(t, err)
 		assert.Nil(t, rctx.NutanixMachine.Status.FailureReason)
 	})
@@ -6029,7 +6035,7 @@ func TestNutanixMachineReconciler_gpuTakenAfterList(t *testing.T) {
 		assert.Equal(t, "1", rctx.NutanixMachine.Annotations[GPUWaitFailureCountAnnotation])
 	})
 
-	t.Run("power-on task VMM-31304 without GPUs in the spec sets PowerOnError", func(t *testing.T) {
+	t.Run("power-on task VMM-31304 without GPUs in the spec leaves failureReason unset", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 		mockConvergedClient, rctx, reconciler, _ := newRctx(t, ctrl, nil)
@@ -6040,8 +6046,8 @@ func TestNutanixMachineReconciler_gpuTakenAfterList(t *testing.T) {
 		require.Error(t, err)
 		_, ok := requeueAfterFromError(err)
 		assert.False(t, ok)
-		require.NotNil(t, rctx.NutanixMachine.Status.FailureReason)
-		assert.Equal(t, powerOnErrorFailureReason, *rctx.NutanixMachine.Status.FailureReason)
+		assert.Nil(t, rctx.NutanixMachine.Status.FailureReason)
+		// Not a GPU-spec machine, so no GPU wait; VMM-31304 is still retriable.
 		assert.NotContains(t, rctx.NutanixMachine.Annotations, GPUWaitFailureCountAnnotation)
 	})
 
@@ -9881,7 +9887,7 @@ func TestNutanixMachineReconciler_reconcileNormal_failedPendingCreateTask(t *tes
 		assert.Nil(t, rctx.NutanixMachine.Status.FailureReason)
 	})
 
-	t.Run("terminal child VMM-34418 sets failureReason without CreateAsync or backoff", func(t *testing.T) {
+	t.Run("terminal child VMM-30102 sets failureReason without CreateAsync or backoff", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 		mockConvergedClient, rctx, reconciler := setup(t, ctrl)
@@ -9897,7 +9903,7 @@ func TestNutanixMachineReconciler_reconcileNormal_failedPendingCreateTask(t *tes
 				ExtId:                ptr.To("child-place-vm"),
 				Status:               &failedStatus,
 				OperationDescription: ptr.To("Place VM"),
-				ErrorMessages:        []prismErrors.AppMessage{{Code: ptr.To("VMM-34418"), Message: ptr.To("no schedulable host")}},
+				ErrorMessages:        []prismErrors.AppMessage{{Code: ptr.To("VMM-30102"), Message: ptr.To("invalid argument")}},
 			}}, nil),
 			mockConvergedClient.MockTasks.EXPECT().List(gomock.Not(ctx), gomock.Any()).Return([]prismModels.Task{}, nil),
 		)
@@ -9910,7 +9916,7 @@ func TestNutanixMachineReconciler_reconcileNormal_failedPendingCreateTask(t *tes
 
 		_, err := reconciler.reconcileNormal(rctx)
 		require.Error(t, err)
-		assert.ErrorContains(t, err, "no schedulable host")
+		assert.ErrorContains(t, err, "invalid argument")
 		require.NotNil(t, rctx.NutanixMachine.Status.FailureReason)
 		assert.Equal(t, createErrorFailureReason, *rctx.NutanixMachine.Status.FailureReason)
 		assert.Equal(t, "partial-vm-uuid", rctx.NutanixMachine.Status.VmUUID)
@@ -9979,7 +9985,7 @@ func TestNutanixMachineReconciler_getOrCreateVM_listedVMWithTerminalFailedTask(t
 	mockConvergedClient.MockTasks.EXPECT().Get(ctx, taskUUID).Return(&prismModels.Task{
 		ExtId:         ptr.To(taskUUID),
 		Status:        ptr.To(prismModels.TASKSTATUS_FAILED),
-		ErrorMessages: []prismErrors.AppMessage{{Code: ptr.To("VMM-34418"), Message: ptr.To("no schedulable host")}},
+		ErrorMessages: []prismErrors.AppMessage{{Code: ptr.To("VMM-30102"), Message: ptr.To("invalid argument")}},
 	}, nil)
 	mockConvergedClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{}, nil)
 
