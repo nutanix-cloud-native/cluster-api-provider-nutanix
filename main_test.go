@@ -313,6 +313,8 @@ func TestRunManagerCreateInformerFailure(t *testing.T) {
 	}
 
 	mgr := mockctlclient.NewMockManager(ctrl)
+	client := mockctlclient.NewMockClient(ctrl)
+	mgr.EXPECT().GetClient().Return(client)
 	mgr.EXPECT().GetConfig().Return(failingRestConfig)
 	err := runManager(context.Background(), mgr, nil)
 	assert.Error(t, err)

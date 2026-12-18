@@ -41,7 +41,7 @@ func GetPEUUID(ctx context.Context, client *v4Converged.Client, rg *multidomainM
 		return "", fmt.Errorf("cannot retrieve Prism Element UUID if nutanix client is nil")
 	}
 	if peUUID == nil && peName == nil {
-		return "", fmt.Errorf("cluster name or uuid must be passed in order to retrieve the Prism Element UUID")
+		return "", NewTerminalError("cluster name or uuid must be passed in order to retrieve the Prism Element UUID")
 	}
 
 	// Project-scoped path: resolve against the resource group's placement targets.
@@ -97,10 +97,10 @@ func GetPEClusterByIdentifier(ctx context.Context, client *v4Converged.Client, p
 		case 0:
 			return nil, &terminalError{message: fmt.Sprintf("failed to retrieve Prism Element cluster by name %s", *peName)}
 		default:
-			return nil, fmt.Errorf("more than one Prism Element cluster found with name %s", *peName)
+			return nil, NewTerminalError(fmt.Sprintf("more than one Prism Element cluster found with name %s", *peName))
 		}
 	}
-	return nil, fmt.Errorf("failed to retrieve Prism Element cluster by name or uuid. Verify input parameters")
+	return nil, NewTerminalError("failed to retrieve Prism Element cluster by name or uuid. Verify input parameters")
 }
 
 // IsPEAvailable returns whether the Prism Element cluster with the given UUID is currently available.
@@ -152,7 +152,7 @@ func resolvePEFromResourceGroup(ctx context.Context, client *v4Converged.Client,
 		return "", &terminalError{message: fmt.Sprintf(
 			"failed to retrieve Prism Element cluster by name %s in this project's resource group", *peName)}
 	default:
-		return "", fmt.Errorf("more than one Prism Element cluster found with name %s in this project's resource group", *peName)
+		return "", NewTerminalError(fmt.Sprintf("more than one Prism Element cluster found with name %s in this project's resource group", *peName))
 	}
 }
 
@@ -191,7 +191,7 @@ func GetStorageContainerInCluster(ctx context.Context, client *v4Converged.Clien
 		identifier = *storageContainerIdentifier.Name
 		filter = fmt.Sprintf("name eq '%s'", identifier)
 	default:
-		return nil, fmt.Errorf("storage container identifier is missing both name and uuid")
+		return nil, NewTerminalError("storage container identifier is missing both name and uuid")
 	}
 
 	switch {
@@ -200,7 +200,7 @@ func GetStorageContainerInCluster(ctx context.Context, client *v4Converged.Clien
 	case clusterIdentifier.IsName():
 		filter = fmt.Sprintf("%s and clusterName eq '%s'", filter, *clusterIdentifier.Name)
 	default:
-		return nil, fmt.Errorf("cluster identifier is missing both name and uuid")
+		return nil, NewTerminalError("cluster identifier is missing both name and uuid")
 	}
 
 	storageContainers, err := client.StorageContainers.List(ctx, converged.WithFilter(filter))

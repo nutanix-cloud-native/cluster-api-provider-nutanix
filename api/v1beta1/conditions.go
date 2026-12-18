@@ -115,6 +115,10 @@ const (
 
 	VMProvisionedTaskFailed = "FailedVMTask"
 
+	// NoAvailableGPUs indicates matching GPUs exist on the Prism Element but none
+	// are currently unused. This is transient: CAPX should requeue until a GPU frees.
+	NoAvailableGPUs = "NoAvailableGPUs"
+
 	// VMAddressesAssignedCondition shows the status of the process of assigning the VM addresses
 	VMAddressesAssignedCondition capiv1beta1.ConditionType = "VMAddressesAssigned"
 
@@ -144,6 +148,10 @@ const (
 	// VHADomainPCResourcesValidationFailedReason indicates that one or more vHA domain PC resources
 	// are missing or could not be validated in Prism Central.
 	VHADomainPCResourcesValidationFailedReason = "VHADomainPCResourcesValidationFailed"
+
+	// VHADomainProtectionPolicyCreateFailedReason indicates that Prism protection-policy Create
+	// failed (terminally, or after exhausting sticky create retries).
+	VHADomainProtectionPolicyCreateFailedReason = "VHADomainProtectionPolicyCreateFailed"
 
 	// VHADomainSafeForDeletionCondition indicates whether the NutanixVirtualHADomain object is safe
 	// for deletion, ie., its owning Cluster/NutanixCluster are in deletion and its PC resources are cleaned up.

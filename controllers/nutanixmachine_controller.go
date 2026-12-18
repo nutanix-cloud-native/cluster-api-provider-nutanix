@@ -64,11 +64,14 @@ import (
 
 	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
 	nctx "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/context"
+	capxmetrics "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/metrics"
 	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/services"
 	"github.com/nutanix-cloud-native/prism-go-client/converged"
 	v4Converged "github.com/nutanix-cloud-native/prism-go-client/converged/v4"
 	prismclientv3 "github.com/nutanix-cloud-native/prism-go-client/v3"
 )
+
+const nutanixClusterGoneRequeueAfter = 1 * time.Minute
 
 var (
 	minMachineSystemDiskSize resource.Quantity
@@ -126,6 +129,20 @@ func clearVMCreationTaskID(machine *infrav1.NutanixMachine) {
 		return
 	}
 	delete(machine.Annotations, VMCreationTaskIDAnnotation)
+}
+
+func setVMDeletionTaskID(machine *infrav1.NutanixMachine, taskUUID string) {
+	if machine.Annotations == nil {
+		machine.Annotations = map[string]string{}
+	}
+	machine.Annotations[VMDeletionTaskIDAnnotation] = taskUUID
+}
+
+func clearVMDeletionTaskID(machine *infrav1.NutanixMachine) {
+	if machine.Annotations == nil {
+		return
+	}
+	delete(machine.Annotations, VMDeletionTaskIDAnnotation)
 }
 
 func init() {
@@ -316,10 +333,16 @@ func (r *NutanixMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		Namespace: cluster.Namespace,
 		Name:      cluster.Spec.InfrastructureRef.Name,
 	}
+	machineDeleting := !ntxMachine.DeletionTimestamp.IsZero()
 	err = r.Get(ctx, nclKey, ntxCluster)
 	if err != nil {
-		log.Error(err, "Waiting for NutanixCluster")
-		return reconcile.Result{}, nil
+		if !apierrors.IsNotFound(err) || !machineDeleting {
+			log.Error(err, "Waiting for NutanixCluster")
+			return reconcile.Result{}, nil
+		}
+		log.Info("NutanixCluster not found while NutanixMachine is deleting")
+		ntxCluster = nil
+		err = nil
 	}
 
 	// Initialize the patch helper.
@@ -330,17 +353,24 @@ func (r *NutanixMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	log.Info(fmt.Sprintf("Reconciling NutanixMachine %s in namespace %s", ntxMachine.Name, ntxMachine.Namespace))
-	// Create a Nutanix client for the NutanixCluster.
-	v3Client, err := getPrismCentralClientForCluster(ctx, ntxCluster, r.SecretInformer, r.ConfigMapInformer)
-	if err != nil {
-		log.Error(err, "error occurred while fetching prism central client")
-		return reconcile.Result{}, err
-	}
 
-	convergedClient, err := getPrismCentralConvergedV4ClientForCluster(ctx, ntxCluster, r.SecretInformer, r.ConfigMapInformer)
-	if err != nil {
-		log.Error(err, "error occurred while fetching prism central converged client")
-		return reconcile.Result{}, err
+	var v3Client *prismclientv3.Client
+	var convergedClient *v4Converged.Client
+	if ntxCluster != nil {
+		// Create a Nutanix client for the NutanixCluster.
+		v3Client, err = getPrismCentralClientForCluster(ctx, ntxCluster, r.SecretInformer, r.ConfigMapInformer)
+		if err != nil {
+			log.Error(err, "error occurred while fetching prism central client")
+			capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixMachine, capxmetrics.OpPCClientInit, err, false)
+			return reconcile.Result{}, err
+		}
+
+		convergedClient, err = getPrismCentralConvergedV4ClientForCluster(ctx, ntxCluster, r.SecretInformer, r.ConfigMapInformer)
+		if err != nil {
+			log.Error(err, "error occurred while fetching prism central converged client")
+			capxmetrics.Default().RecordError(capxmetrics.ResourceNutanixMachine, capxmetrics.OpPCClientInit, err, false)
+			return reconcile.Result{}, err
+		}
 	}
 
 	rctx := &nctx.MachineContext{
@@ -357,9 +387,17 @@ func (r *NutanixMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	defer func() {
 		if err == nil {
 			// Always attempt to Patch the NutanixMachine object and its status after each reconciliation.
-			if err := patchHelper.Patch(ctx, ntxMachine); err != nil {
-				log.Error(err, "failed to patch NutanixMachine")
-				reterr = kerrors.NewAggregate([]error{reterr, err})
+			// Once the last finalizer is removed the object can be gone before the patch lands.
+			if patchErr := patchHelper.Patch(ctx, ntxMachine); patchErr != nil {
+				objectGone := machineDeleting && len(ntxMachine.Finalizers) == 0 &&
+					kerrors.FilterOut(errors.Cause(patchErr), apierrors.IsNotFound) == nil
+				if !objectGone {
+					log.Error(patchErr, "failed to patch NutanixMachine")
+					reterr = kerrors.NewAggregate([]error{reterr, patchErr})
+				}
+			} else {
+				// Terminal metrics follow the persisted FailureReason, not the in-memory decision.
+				commitPendingInfraFailure(rctx)
 			}
 			log.V(1).Info(fmt.Sprintf("Patched NutanixMachine. Spec: %+v. Status: %+v.",
 				ntxMachine.Spec, ntxMachine.Status))
@@ -369,7 +407,7 @@ func (r *NutanixMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}()
 
 	// Handle deleted machines
-	if !ntxMachine.DeletionTimestamp.IsZero() {
+	if machineDeleting {
 		return r.reconcileDelete(rctx)
 	}
 
@@ -380,7 +418,6 @@ func (r *NutanixMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (reconcile.Result, error) {
 	ctx := rctx.Context
 	log := ctrl.LoggerFrom(ctx)
-	convergedClient := rctx.ConvergedClient
 	vmName := rctx.Machine.Name
 	log.Info(fmt.Sprintf("Handling deletion of VM: %s", vmName))
 	v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, capiv1beta1.DeletingReason, capiv1beta1.ConditionSeverityInfo, "")
@@ -399,6 +436,50 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 		errorMsg := fmt.Errorf("failed to get VM UUID during delete: %w", err)
 		log.Error(errorMsg, "failed to delete VM")
 		return reconcile.Result{}, errorMsg
+	}
+
+	// Without the NutanixCluster there are no Prism credentials, so a recorded VM cannot be
+	// deleted. Dropping the finalizer in that case would leak the VM, so keep it and surface
+	// the problem for an operator.
+	if rctx.NutanixCluster == nil {
+		if vmUUID == "" {
+			log.Info(fmt.Sprintf("NutanixCluster is gone and no VM was recorded for %s; removing finalizers", vmName))
+			ctrlutil.RemoveFinalizer(rctx.NutanixMachine, infrav1.NutanixMachineFinalizer)
+			ctrlutil.RemoveFinalizer(rctx.NutanixMachine, infrav1.DeprecatedNutanixMachineFinalizer)
+			return reconcile.Result{}, nil
+		}
+		errorMsg := fmt.Sprintf("cannot delete VM %s with UUID %s: NutanixCluster no longer exists, so Prism Central credentials are unavailable", vmName, vmUUID)
+		log.Info(errorMsg)
+		v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.DeletionFailed, capiv1beta1.ConditionSeverityError, "%s", errorMsg)
+		v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+			Type:    string(infrav1.VMProvisionedCondition),
+			Status:  metav1.ConditionFalse,
+			Reason:  infrav1.DeletionFailed,
+			Message: errorMsg,
+		})
+		return reconcile.Result{RequeueAfter: nutanixClusterGoneRequeueAfter}, nil
+	}
+
+	return r.continueVMDeletion(rctx, vmUUID, true)
+}
+
+// continueVMDeletion polls a recorded delete task before looking the VM up.
+// allowSubmit is false after this reconcile has already called DeleteAsync, so a
+// task that finishes immediately is followed by one more lookup (to drop
+// finalizers when the VM is gone) without submitting a second delete in a loop.
+func (r *NutanixMachineReconciler) continueVMDeletion(rctx *nctx.MachineContext, vmUUID string, allowSubmit bool) (reconcile.Result, error) {
+	ctx := rctx.Context
+	log := ctrl.LoggerFrom(ctx)
+	convergedClient := rctx.ConvergedClient
+	vmName := rctx.Machine.Name
+
+	justCompletedDeletion := false
+	if taskID := rctx.NutanixMachine.Annotations[VMDeletionTaskIDAnnotation]; taskID != "" {
+		result, fallThrough, completed, pollErr := r.pollPendingVMDeletion(rctx, taskID)
+		justCompletedDeletion = completed
+		if !fallThrough {
+			return result, pollErr
+		}
 	}
 
 	// Check if VMUUID is absent
@@ -421,6 +502,7 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 			Reason:  infrav1.DeletionFailed,
 			Message: errorMsg.Error(),
 		})
+		noteInfraAttempt(rctx, capxmetrics.OpVMDelete, errorMsg, false)
 		return reconcile.Result{}, errorMsg
 	}
 	if waitForRecovered {
@@ -430,6 +512,9 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 
 	if vm == nil {
 		log.Info(fmt.Sprintf("no live VM remains for %s (recorded UUID %s); removing finalizers", vmName, vmUUID))
+		if capxmetrics.ShouldRecordAlreadyAbsent(allowSubmit, justCompletedDeletion) {
+			capxmetrics.Default().RecordIdempotent(capxmetrics.ResourceNutanixMachine, capxmetrics.OpVMDelete, capxmetrics.ReasonAlreadyAbsent)
+		}
 		ctrlutil.RemoveFinalizer(rctx.NutanixMachine, infrav1.NutanixMachineFinalizer)
 		ctrlutil.RemoveFinalizer(rctx.NutanixMachine, infrav1.DeprecatedNutanixMachineFinalizer)
 		return reconcile.Result{}, nil
@@ -465,6 +550,7 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 			Reason:  infrav1.DeletionFailed,
 			Message: errorMsg.Error(),
 		})
+		noteInfraAttempt(rctx, capxmetrics.OpVMDelete, errorMsg, false)
 		return reconcile.Result{}, errorMsg
 	}
 	if taskInProgress {
@@ -492,6 +578,7 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 				Reason:  infrav1.VolumeGroupDetachFailed,
 				Message: err.Error(),
 			})
+			noteInfraAttempt(rctx, capxmetrics.OpVMDelete, err, false)
 
 			return reconcile.Result{}, err
 		}
@@ -502,11 +589,17 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 		return reconcile.Result{RequeueAfter: detachVGRequeueAfter}, nil
 	}
 
+	if !allowSubmit {
+		log.Info(fmt.Sprintf("VM delete task for %s completed but VM %s with UUID %s is still present; requeueing", vmName, *vm.Name, targetUUID))
+		return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+
 	// Delete the VM since the VM was found (err was nil)
 	deleteTaskUUID, err := DeleteVM(ctx, convergedClient, vmName, targetUUID)
 	if err != nil {
 		err := fmt.Errorf("failed to delete VM %s with UUID %s: %w", vmName, targetUUID, err)
 		log.Error(err, "failed to delete VM")
+		noteInfraAttempt(rctx, capxmetrics.OpVMDelete, err, false)
 		v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.DeletionFailed, capiv1beta1.ConditionSeverityWarning, "%s", err.Error())
 		v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
 			Type:    string(infrav1.VMProvisionedCondition),
@@ -517,8 +610,90 @@ func (r *NutanixMachineReconciler) reconcileDelete(rctx *nctx.MachineContext) (r
 
 		return reconcile.Result{}, err
 	}
-	log.Info(fmt.Sprintf("Deletion task with UUID %s received for vm %s with UUID %s. Requeueing", deleteTaskUUID, vmName, targetUUID))
-	return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
+	// Record the task before the status check so a still-running delete is polled
+	// on the next reconcile instead of calling DeleteAsync again.
+	setVMDeletionTaskID(rctx.NutanixMachine, deleteTaskUUID)
+	log.Info(fmt.Sprintf("Deletion task with UUID %s received for vm %s with UUID %s", deleteTaskUUID, vmName, targetUUID))
+	return r.continueVMDeletion(rctx, vmUUID, false)
+}
+
+// pollPendingVMDeletion checks a previously submitted VM delete task once.
+//
+// fallThrough is true when the annotation was cleared and the caller should
+// continue with the normal VM lookup (task succeeded, or the task is gone).
+// Otherwise result and err are the reconcile outcome and the caller must return them.
+//
+//   - QUEUED/RUNNING/CANCELING, empty status, or a transient Tasks.Get error: requeue and keep the annotation.
+//   - SUCCEEDED or task not found: clear the annotation and fall through.
+//   - FAILED/CANCELED: clear the annotation, mark DeletionFailed, and return the error.
+func (r *NutanixMachineReconciler) pollPendingVMDeletion(rctx *nctx.MachineContext, taskUUID string) (reconcile.Result, bool, bool, error) {
+	ctx := rctx.Context
+	log := ctrl.LoggerFrom(ctx)
+	vmName := ""
+	if rctx.Machine != nil {
+		vmName = rctx.Machine.Name
+	}
+
+	task, err := rctx.ConvergedClient.Tasks.Get(ctx, taskUUID)
+	if err != nil {
+		if converged.IsNotFound(err) {
+			// Prism dropped the task. Lookup is the recovery, not a failed delete.
+			// Recording not_found here shares one series across machines and trips
+			// CAPXInfraOperationRetrying on a normal fallback.
+			log.Info(fmt.Sprintf("VM deletion task %s for VM %s was not found; falling back to VM lookup", taskUUID, vmName))
+			clearVMDeletionTaskID(rctx.NutanixMachine)
+			return reconcile.Result{}, true, false, nil
+		}
+		log.Info(fmt.Sprintf("failed to get VM deletion task %s for VM %s; will requeue: %v", taskUUID, vmName, err))
+		noteInfraAttempt(rctx, capxmetrics.OpVMDelete, err, false)
+		return reconcile.Result{RequeueAfter: 5 * time.Second}, false, false, nil
+	}
+	if task == nil || task.Status == nil {
+		log.Info(fmt.Sprintf("VM deletion task %s for VM %s has no status yet; will requeue", taskUUID, vmName))
+		return reconcile.Result{RequeueAfter: 5 * time.Second}, false, false, nil
+	}
+
+	switch *task.Status {
+	case prismModels.TASKSTATUS_SUCCEEDED:
+		log.Info(fmt.Sprintf("VM deletion task %s for VM %s succeeded", taskUUID, vmName))
+		if observeTerminalPrismTask(capxmetrics.OpVMDelete, task, capxmetrics.ResultSuccess) {
+			recordInfraSuccess(capxmetrics.OpVMDelete)
+		}
+		clearVMDeletionTaskID(rctx.NutanixMachine)
+		return reconcile.Result{}, true, true, nil
+	case prismModels.TASKSTATUS_CANCELING:
+		log.Info(fmt.Sprintf("VM deletion task %s for VM %s is CANCELING; requeueing", taskUUID, vmName))
+		return reconcile.Result{RequeueAfter: 5 * time.Second}, false, false, nil
+	case prismModels.TASKSTATUS_FAILED, prismModels.TASKSTATUS_CANCELED:
+		firstTaskSample := observeTerminalPrismTask(capxmetrics.OpVMDelete, task, capxmetrics.ResultError)
+		clearVMDeletionTaskID(rctx.NutanixMachine)
+		var taskErr error
+		if *task.Status == prismModels.TASKSTATUS_CANCELED {
+			taskErr = fmt.Errorf("task %s was canceled: %w", taskUUID, converged.ErrTaskFailed)
+		} else {
+			taskErr = taskFailedErrorFromPrismTask(taskUUID, task)
+		}
+		taskErr = enrichTaskErrorWithFailedSubtasks(ctx, rctx.ConvergedClient, taskUUID, taskErr)
+		errorMsg := fmt.Errorf("failed to delete VM %s: %w", vmName, taskErr)
+		log.Error(errorMsg, "failed to delete VM")
+		v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.DeletionFailed, capiv1beta1.ConditionSeverityWarning, "%s", errorMsg.Error())
+		v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+			Type:    string(infrav1.VMProvisionedCondition),
+			Status:  metav1.ConditionFalse,
+			Reason:  infrav1.DeletionFailed,
+			Message: errorMsg.Error(),
+		})
+		// Delete keeps retrying, so this is not terminal even though the task itself failed.
+		// A stale-cache reconcile, or one whose annotation-clearing patch failed, re-polls
+		// the same failed task: count that Prism failure once.
+		if firstTaskSample {
+			noteInfraAttempt(rctx, capxmetrics.OpVMDelete, errorMsg, false)
+		}
+		return reconcile.Result{}, false, false, errorMsg
+	default:
+		log.Info(fmt.Sprintf("VM deletion task %s for VM %s is %s; requeueing to re-check on a later reconcile", taskUUID, vmName, task.Status.GetName()))
+		return reconcile.Result{RequeueAfter: 5 * time.Second}, false, false, nil
+	}
 }
 
 // vmToDelete returns the AHV VM CAPX should delete for this Machine.
@@ -676,11 +851,16 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 	if ready := r.ensureBootstrapRef(rctx); !ready {
 		return reconcile.Result{}, nil
 	}
+	// The stuck clock starts here, after bootstrap data exists, not at object creation.
+	capxmetrics.StampVMCreateStartedAt(rctx.NutanixMachine, nowFunc())
 
 	// A create task already submitted to Prism is polled by UUID. That is one Tasks.Get,
 	// and it skips PC version, project, resource-group, and VM-spec lookups while the
 	// task is still running. A missing task falls through to the full create path.
+	// A failed task is classified once the project is resolved and never re-creates
+	// in this reconcile.
 	var vm *vmmconfig.Vm
+	var failedCreateErr error
 	if taskID := rctx.NutanixMachine.Annotations[VMCreationTaskIDAnnotation]; taskID != "" && rctx.NutanixMachine.Status.VmUUID == "" {
 		pollVM, pollErr := r.pollPendingVMCreation(rctx, taskID)
 		switch {
@@ -689,7 +869,9 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 		case isVMCreationInProgress(pollErr):
 			log.Info(fmt.Sprintf("VM %s creation is still in progress; requeueing.", rctx.Machine.Name))
 			return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
-		case isVMCreationTaskNotFound(pollErr) || isPrismTaskFailed(pollErr):
+		case isPrismTaskFailed(pollErr):
+			failedCreateErr = pollErr
+		case isVMCreationTaskNotFound(pollErr):
 		default:
 			log.Error(pollErr, fmt.Sprintf("Failed to create VM %s.", rctx.Machine.Name))
 			return reconcile.Result{}, pollErr
@@ -700,8 +882,12 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 	pcVersion, err := rctx.ConvergedClient.DomainManager.GetPrismCentralVersion(rctx.Context)
 	if err != nil {
 		log.Error(err, fmt.Sprintf("failed to get the PC version for cluster %s", rctx.NutanixCluster.Name))
-		return reconcile.Result{}, fmt.Errorf("failed to get the PC version for cluster %s: %w", rctx.NutanixCluster.Name, err)
+		versionErr := fmt.Errorf("failed to get the PC version for cluster %s: %w", rctx.NutanixCluster.Name, err)
+		// PC version lookup does not set FailureReason. Each reconcile is a new attempt.
+		noteInfraAttempt(rctx, capxmetrics.OpPCVersion, versionErr, false)
+		return reconcile.Result{}, versionErr
 	}
+	recordCreateStepSuccess(rctx, capxmetrics.OpPCVersion)
 
 	rctx.PCVersion = pcVersion
 	log.V(1).Info(fmt.Sprintf("PC version %s", pcVersion))
@@ -720,17 +906,23 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 	if err != nil {
 		errorMsg := fmt.Errorf("error occurred while resolving project for VM %s: %w", rctx.Machine.Name, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpProject, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpProject, errorMsg, false)
 		}
 		return reconcile.Result{}, errorMsg
 	}
+	recordCreateStepSuccess(rctx, capxmetrics.OpProject)
 	if err := r.validateProjectPolicy(rctx, effectiveProject); err != nil {
 		errorMsg := fmt.Errorf("project policy validation failed for VM %s: %w", rctx.Machine.Name, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpProjectPolicy, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpProjectPolicy, errorMsg, false)
 		}
 		return reconcile.Result{}, errorMsg
 	}
+	recordCreateStepSuccess(rctx, capxmetrics.OpProjectPolicy)
 	if effectiveProject != nil {
 		log.V(1).Info(fmt.Sprintf("Effective project ExtID for VM %s: %s", rctx.Machine.Name, *effectiveProject.ExtID))
 	} else {
@@ -742,15 +934,18 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 	// Resource groups are a PC 7.6+ concept, so skip resolution entirely on older PC
 	// versions even when an explicit (v3-resolved) project is present.
 	var resourceGroup *multidomainModels.ResourceGroup
-	if vm == nil && services.IsPCVersionHigherThan75(rctx.PCVersion) && effectiveProject != nil && effectiveProject.ExtID != nil {
+	if vm == nil && failedCreateErr == nil && services.IsPCVersionHigherThan75(rctx.PCVersion) && effectiveProject != nil && effectiveProject.ExtID != nil {
 		resourceGroup, err = resolveResourceGroup(rctx, effectiveProject)
 		if err != nil {
 			errorMsg := fmt.Errorf("failed to resolve resource group for VM %s: %w", rctx.Machine.Name, err)
 			if !isRetryableAPIError(err) {
-				rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+				setInfraFailure(rctx, capxmetrics.OpResourceGroup, createErrorFailureReason, errorMsg)
+			} else {
+				noteInfraAttempt(rctx, capxmetrics.OpResourceGroup, errorMsg, false)
 			}
 			return reconcile.Result{}, errorMsg
 		}
+		recordCreateStepSuccess(rctx, capxmetrics.OpResourceGroup)
 		if resourceGroup != nil {
 			log.V(1).Info(fmt.Sprintf("Resolved resource group %s for VM %s", *resourceGroup.ExtId, rctx.Machine.Name))
 		}
@@ -758,7 +953,15 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 
 	// Create or get existing VM. Skipped when pollPendingVMCreation already adopted one.
 	if vm == nil {
-		vm, err = r.getOrCreateVM(rctx, effectiveProject, resourceGroup)
+		if failedCreateErr != nil {
+			var projectExtID *string
+			if effectiveProject != nil {
+				projectExtID = effectiveProject.ExtID
+			}
+			vm, err = r.handleFailedVMCreate(rctx, failedCreateErr, projectExtID)
+		} else {
+			vm, err = r.getOrCreateVM(rctx, effectiveProject, resourceGroup)
+		}
 		if err != nil {
 			// The VM creation task has been submitted to Prism Central but has not yet completed.
 			// This is not a failure: requeue and re-check the task on a later reconcile instead of
@@ -768,10 +971,15 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 				log.Info(fmt.Sprintf("VM %s creation is still in progress; requeueing.", rctx.Machine.Name))
 				return reconcile.Result{RequeueAfter: 5 * time.Second}, nil
 			}
-			log.Error(err, fmt.Sprintf("Failed to create VM %s.", rctx.Machine.Name))
 			if requeueAfter, ok := requeueAfterFromError(err); ok {
+				if services.IsNoAvailableGPUs(err) {
+					log.Info(fmt.Sprintf("Waiting for a free GPU to create VM %s: %v", rctx.Machine.Name, err))
+				} else {
+					log.Error(err, fmt.Sprintf("Failed to create VM %s.", rctx.Machine.Name))
+				}
 				return reconcile.Result{RequeueAfter: requeueAfter}, nil
 			}
+			log.Error(err, fmt.Sprintf("Failed to create VM %s.", rctx.Machine.Name))
 			return reconcile.Result{}, err
 		}
 	}
@@ -792,6 +1000,10 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 	if vm.PowerState == nil || *vm.PowerState != vmmconfig.POWERSTATE_ON {
 		vm, err = r.powerOnVM(rctx, *vm.ExtId, rctx.Machine.Name, effectiveProject)
 		if err != nil {
+			if requeueAfter, ok := requeueAfterFromError(err); ok {
+				log.Info(fmt.Sprintf("Waiting for a free GPU to power on VM %s: %v", rctx.Machine.Name, err))
+				return reconcile.Result{RequeueAfter: requeueAfter}, nil
+			}
 			log.Error(err, fmt.Sprintf("Failed to power on VM %s.", rctx.Machine.Name))
 			return reconcile.Result{}, err
 		}
@@ -829,6 +1041,9 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 
 	log.Info(fmt.Sprintf("Assigning IP addresses to VM with name: %s, vmUUID: %s", rctx.NutanixMachine.Name, rctx.NutanixMachine.Status.VmUUID))
 	if err := r.assignAddressesToMachine(rctx, vm); err != nil {
+		if !errors.Is(err, errAddressesPending) {
+			noteInfraAttempt(rctx, capxmetrics.OpAddressAssign, err, false)
+		}
 		errorMsg := fmt.Errorf("failed to assign addresses to VM %s with UUID %s: %w", rctx.Machine.Name, rctx.NutanixMachine.Status.VmUUID, err)
 		log.Error(errorMsg, "failed to assign addresses")
 		v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMAddressesAssignedCondition, infrav1.VMAddressesFailed, capiv1beta1.ConditionSeverityError, "%s", err.Error())
@@ -848,6 +1063,7 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 		Reason: infrav1.Succeeded,
 	})
 
+	observeMachineProvision(rctx.NutanixMachine, capxmetrics.ResultSuccess)
 	rctx.NutanixMachine.Status.Ready = true
 	log.V(1).Info(fmt.Sprintf("Created VM %s for cluster %s, update NutanixMachine spec.providerID to %s, and machinespec %+v, vmUuid: %s",
 		rctx.Machine.Name, rctx.NutanixCluster.Name, rctx.NutanixMachine.Spec.ProviderID,
@@ -1101,7 +1317,7 @@ func (r *NutanixMachineReconciler) getFailureDomainSpec(rctx *nctx.MachineContex
 	fdObj := &infrav1.NutanixFailureDomain{}
 	fdKey := client.ObjectKey{Name: fdName, Namespace: rctx.NutanixMachine.Namespace}
 	if err := r.Get(rctx.Context, fdKey, fdObj); err != nil {
-		return nil, fmt.Errorf("failed to fetch the referent failure domain object %q: %w", fdName, err)
+		return nil, referentFetchError(fmt.Sprintf("failed to fetch the referent failure domain object %q", fdName), err)
 	}
 	return &fdObj.Spec, nil
 }
@@ -1144,7 +1360,7 @@ func (r *NutanixMachineReconciler) getMetroFailureDomainSpec(rctx *nctx.MachineC
 
 	fdCount := len(metroObj.Spec.FailureDomains)
 	if fdCount == 0 {
-		return nil, fmt.Errorf("the NutanixMetro %s has no failureDomains", metroName)
+		return nil, services.NewTerminalError(fmt.Sprintf("the NutanixMetro %s has no failureDomains", metroName))
 	}
 
 	fdObjs := make([]*infrav1.NutanixFailureDomain, fdCount)
@@ -1837,11 +2053,11 @@ func (r *NutanixMachineReconciler) validateMachineConfig(rctx *nctx.MachineConte
 	}
 
 	if len(rctx.NutanixMachine.Spec.Subnets) == 0 {
-		return fmt.Errorf("at least one subnet is needed to create the VM %s", rctx.NutanixMachine.Name)
+		return services.NewTerminalError(fmt.Sprintf("at least one subnet is needed to create the VM %s", rctx.NutanixMachine.Name))
 	}
 	if (rctx.NutanixMachine.Spec.Cluster.Name == nil || *rctx.NutanixMachine.Spec.Cluster.Name == "") &&
 		(rctx.NutanixMachine.Spec.Cluster.UUID == nil || *rctx.NutanixMachine.Spec.Cluster.UUID == "") {
-		return fmt.Errorf("cluster name or uuid are required to create the VM %s", rctx.NutanixMachine.Name)
+		return services.NewTerminalError(fmt.Sprintf("cluster name or uuid are required to create the VM %s", rctx.NutanixMachine.Name))
 	}
 
 	diskSize := rctx.NutanixMachine.Spec.SystemDiskSize
@@ -1849,7 +2065,7 @@ func (r *NutanixMachineReconciler) validateMachineConfig(rctx *nctx.MachineConte
 	if diskSize.Cmp(minMachineSystemDiskSize) < 0 {
 		diskSizeMib := services.GetMibValueOfQuantity(diskSize)
 		minMachineSystemDiskSizeMib := services.GetMibValueOfQuantity(minMachineSystemDiskSize)
-		return fmt.Errorf("minimum systemDiskSize is %vMib but given %vMib", minMachineSystemDiskSizeMib, diskSizeMib)
+		return services.NewTerminalError(fmt.Sprintf("minimum systemDiskSize is %vMib but given %vMib", minMachineSystemDiskSizeMib, diskSizeMib))
 	}
 
 	// Only validate CPU and memory if VMProfile is not set
@@ -1859,17 +2075,17 @@ func (r *NutanixMachineReconciler) validateMachineConfig(rctx *nctx.MachineConte
 		if memorySize.Cmp(minMachineMemorySize) < 0 {
 			memorySizeMib := services.GetMibValueOfQuantity(memorySize)
 			minMachineMemorySizeMib := services.GetMibValueOfQuantity(minMachineMemorySize)
-			return fmt.Errorf("minimum memorySize is %vMib but given %vMib", minMachineMemorySizeMib, memorySizeMib)
+			return services.NewTerminalError(fmt.Sprintf("minimum memorySize is %vMib but given %vMib", minMachineMemorySizeMib, memorySizeMib))
 		}
 
 		vcpusPerSocket := rctx.NutanixMachine.Spec.VCPUsPerSocket
 		if vcpusPerSocket < int32(minVCPUsPerSocket) {
-			return fmt.Errorf("minimum vcpus per socket is %v but given %v", minVCPUsPerSocket, vcpusPerSocket)
+			return services.NewTerminalError(fmt.Sprintf("minimum vcpus per socket is %v but given %v", minVCPUsPerSocket, vcpusPerSocket))
 		}
 
 		vcpuSockets := rctx.NutanixMachine.Spec.VCPUSockets
 		if vcpuSockets < int32(minVCPUSockets) {
-			return fmt.Errorf("minimum vcpu sockets is %v but given %v", minVCPUSockets, vcpuSockets)
+			return services.NewTerminalError(fmt.Sprintf("minimum vcpu sockets is %v but given %v", minVCPUSockets, vcpuSockets))
 		}
 	}
 
@@ -1922,7 +2138,9 @@ func (r *NutanixMachineReconciler) validateDataDisks(dataDisks []infrav1.Nutanix
 	}
 
 	if len(errors) > 0 {
-		return fmt.Errorf("data disks validation errors: %v", errors)
+		// Spec mistakes are deterministic. A plain fmt.Errorf is ClassUnknown, which
+		// isRetryableAPIError treats as retryable, so FailureMessage would never be set.
+		return services.NewTerminalError(fmt.Sprintf("data disks validation errors: %v", errors))
 	}
 
 	return nil
@@ -2077,6 +2295,7 @@ func (r *NutanixMachineReconciler) persistFailedVMCreateBackoff(rctx *nctx.Machi
 		patched.Annotations = map[string]string{}
 	}
 	delete(patched.Annotations, VMCreationRequestIDAnnotation)
+	delete(patched.Annotations, VMCreationTaskIDAnnotation)
 	patched.Annotations[VMCreateFailureCountAnnotation] = strconv.Itoa(failureCount)
 	if retryAt != nil {
 		patched.Annotations[VMCreateRetryAfterAnnotation] = retryAt.UTC().Format(time.RFC3339)
@@ -2092,6 +2311,7 @@ func (r *NutanixMachineReconciler) persistFailedVMCreateBackoff(rctx *nctx.Machi
 		rctx.NutanixMachine.Annotations = map[string]string{}
 	}
 	delete(rctx.NutanixMachine.Annotations, VMCreationRequestIDAnnotation)
+	delete(rctx.NutanixMachine.Annotations, VMCreationTaskIDAnnotation)
 	rctx.NutanixMachine.Annotations[VMCreateFailureCountAnnotation] = strconv.Itoa(failureCount)
 	if retryAt != nil {
 		rctx.NutanixMachine.Annotations[VMCreateRetryAfterAnnotation] = retryAt.UTC().Format(time.RFC3339)
@@ -2147,6 +2367,10 @@ func setVMProvisionedTaskFailedCondition(rctx *nctx.MachineContext, attempt int,
 	} else {
 		msg = fmt.Sprintf("Prism VM create failed (attempt %d/%d); will retry after %s: %v", attempt, maxFailedVMCreateAttempts, retryAfter, createErr)
 	}
+	markVMProvisionedTaskFailed(rctx, msg)
+}
+
+func markVMProvisionedTaskFailed(rctx *nctx.MachineContext, msg string) {
 	v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.VMProvisionedTaskFailed, capiv1beta1.ConditionSeverityError, "%s", msg)
 	v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
 		Type:    string(infrav1.VMProvisionedCondition),
@@ -2156,13 +2380,124 @@ func setVMProvisionedTaskFailedCondition(rctx *nctx.MachineContext, attempt int,
 	})
 }
 
-// adoptVMAfterFailedCreate re-reads Prism after a confirmed CreateVm task failure.
-// The lookup at the start of getOrCreateVM ran before this attempt, so it cannot see a
-// VM this task just created. A hit adopts that VM and leaves the request id in place.
+// handleFailedVMCreate decides what a failed VM create means, whether it failed
+// synchronously or as a Prism task polled on a later reconcile:
+//   - ClassTerminal: set failureReason; no adopt and no sticky backoff. A failed task
+//     may still have left a partial VM, so its identity is recorded for delete.
+//   - ClassAccepted: adopt the VM Prism says exists, otherwise set failureReason.
+//   - otherwise: adopt a VM left behind by the failed task, otherwise arm the sticky backoff.
+//
+// The create task id is cleared only once one of these outcomes is recorded. A lookup
+// or patch error keeps it, so the next reconcile re-polls the failed task and retries.
+func (r *NutanixMachineReconciler) handleFailedVMCreate(rctx *nctx.MachineContext, err error, projectExtID *string) (*vmmconfig.Vm, error) {
+	if isGPUShortage(rctx, err) {
+		// The GPU was taken after GetGPUList picked it: wait for one like #826 does
+		// for a GPU list with none free, instead of failing terminally.
+		adopted, adoptErr := r.adoptVMAfterFailedCreate(rctx, err, projectExtID)
+		if adoptErr != nil {
+			// The task annotation stays. The next poll must not record another sample.
+			return nil, adoptErr
+		}
+		if adopted != nil {
+			observeSettledPrismTask(err)
+			return adopted, nil
+		}
+		// recoverNoAvailableGPUs settles the failed task once its patch drops the task id.
+		return nil, r.recoverNoAvailableGPUs(rctx, fmt.Errorf("%w: %w", services.ErrNoAvailableGPUs, err), createErrorFailureReason, true)
+	}
+	switch services.ClassifyError(err) {
+	case services.ClassTerminal:
+		if isPrismTaskFailed(err) {
+			if recordErr := r.recordVMLeftByFailedCreate(rctx, projectExtID); recordErr != nil {
+				return nil, recordErr
+			}
+		}
+		return nil, failTerminalVMCreate(rctx, err)
+	case services.ClassAccepted:
+		adopted, adoptErr := r.adoptVMAfterFailedCreate(rctx, err, projectExtID)
+		if adoptErr != nil {
+			// The task annotation stays. The next poll must not record another sample.
+			return nil, adoptErr
+		}
+		if adopted != nil {
+			observeSettledPrismTask(err)
+			return adopted, nil
+		}
+		// Code said the VM exists. FindVM did not find it.
+		clearVMCreationTaskID(rctx.NutanixMachine)
+		observeSettledPrismTask(err)
+		setInfraFailure(rctx, capxmetrics.OpVMCreate, createErrorFailureReason, err)
+		return nil, err
+	}
+	adopted, adoptErr := r.adoptVMAfterFailedCreate(rctx, err, projectExtID)
+	if adoptErr != nil {
+		return nil, adoptErr
+	}
+	if adopted != nil {
+		observeSettledPrismTask(err)
+		return adopted, nil
+	}
+	return nil, r.recoverStickyFailedVMCreate(rctx, err)
+}
+
+// finishTerminalVMCreate persists the VM UUID, then marks the create terminal.
+// A failed identity patch is returned as-is. The create task annotation stays, so the
+// next reconcile polls the same task, retries the patch, and can still delete the VM.
+func (r *NutanixMachineReconciler) finishTerminalVMCreate(rctx *nctx.MachineContext, vm *vmmconfig.Vm, pollErr error) error {
+	if err := r.recordVMIdentity(rctx, vm); err != nil {
+		return err
+	}
+	return failTerminalVMCreate(rctx, pollErr)
+}
+
+func failTerminalVMCreate(rctx *nctx.MachineContext, err error) error {
+	clearVMCreationTaskID(rctx.NutanixMachine)
+	observeSettledPrismTask(err)
+	if isPrismTaskFailed(err) {
+		markVMProvisionedTaskFailed(rctx, fmt.Sprintf("Prism VM create failed with a non-retryable error; not retrying: %v", err))
+	}
+	// failureReason may already be set by vmCreateFailure for sync errors.
+	setInfraFailure(rctx, capxmetrics.OpVMCreate, createErrorFailureReason, err)
+	return err
+}
+
+// recordVMLeftByFailedCreate records the identity of a VM a terminally failed create
+// task left behind, without adopting it, so reconcileDelete can remove it. A lookup
+// error is returned so the caller keeps the task id and re-polls instead of setting
+// failureReason with a possibly orphaned VM. A patch error is only logged: the
+// in-memory identity is persisted by the end-of-reconcile patch.
+func (r *NutanixMachineReconciler) recordVMLeftByFailedCreate(rctx *nctx.MachineContext, projectExtID *string) error {
+	if rctx.NutanixMachine.Status.VmUUID != "" {
+		return nil
+	}
+	log := ctrl.LoggerFrom(rctx.Context)
+	found, err := FindVM(rctx.Context, rctx.ConvergedClient, rctx.Machine, rctx.NutanixMachine, rctx.Machine.Name, projectExtID, rctx.PCVersion, nutanixV3Service(rctx))
+	if err != nil {
+		log.Error(err, "failed to look up VM after terminal Prism create task failure; keeping creation task id")
+		return err
+	}
+	if found == nil {
+		return nil
+	}
+	log.Info("Recording VM left by terminal Prism create task failure so delete can remove it",
+		"vmUUID", ptr.Deref(found.ExtId, ""))
+	if err := r.recordVMIdentity(rctx, found); err != nil {
+		log.Error(err, "failed to record VM identity after terminal create task failure")
+	}
+	return nil
+}
+
+// adoptVMAfterFailedCreate re-reads Prism after a create failure that may have left a VM.
+// Runs for Prism task failures and for ClassAccepted sync errors (e.g. 409 already exists).
+// Terminal classifications skip adopt. A hit adopts that VM and leaves the request id in place.
 // A lookup error also leaves the request id in place: clearing it without confirming
 // the VM is absent can create a second VM once backoff expires.
 func (r *NutanixMachineReconciler) adoptVMAfterFailedCreate(rctx *nctx.MachineContext, createErr error, projectExtID *string) (*vmmconfig.Vm, error) {
-	if !isPrismTaskFailed(createErr) {
+	class := services.ClassifyError(createErr)
+	if class == services.ClassTerminal && !isGPUShortage(rctx, createErr) {
+		return nil, nil
+	}
+	if class != services.ClassAccepted && !isPrismTaskFailed(createErr) {
 		return nil, nil
 	}
 
@@ -2181,8 +2516,38 @@ func (r *NutanixMachineReconciler) adoptVMAfterFailedCreate(rctx *nctx.MachineCo
 	if clearErr := r.clearVMCreateRecoveryAnnotations(rctx); clearErr != nil {
 		log.Error(clearErr, "failed to clear vm create recovery annotations after adopting VM from failed create")
 	}
+	if err := r.recordVMIdentity(rctx, found); err != nil {
+		log.Error(err, "failed to patch NutanixMachine after adopting VM from failed create")
+		return nil, err
+	}
+	clearVMCreationTaskID(rctx.NutanixMachine)
 	markVMProvisioned(rctx)
 	return found, nil
+}
+
+// recordVMIdentity persists the VM UUID and providerID. Delete finds the VM only
+// through these fields, and the CAPI Machine matches its Node by providerID.
+// The in-memory object is updated even when the patch fails so the end-of-reconcile
+// patch retries it.
+func (r *NutanixMachineReconciler) recordVMIdentity(rctx *nctx.MachineContext, vm *vmmconfig.Vm) error {
+	if vm == nil || vm.ExtId == nil {
+		return nil
+	}
+	patched := rctx.NutanixMachine.DeepCopy()
+	patched.Spec.ProviderID = GenerateProviderID(*vm.ExtId)
+	patched.Status.VmUUID = *vm.ExtId
+	firstIdentity := rctx.NutanixMachine.Status.VmUUID == ""
+	err := r.patchMachineCopy(rctx, patched)
+	rctx.NutanixMachine.Spec.ProviderID = patched.Spec.ProviderID
+	rctx.NutanixMachine.Status.VmUUID = patched.Status.VmUUID
+	if err != nil {
+		noteInfraAttempt(rctx, capxmetrics.OpMachinePatch, err, false)
+		return err
+	}
+	if firstIdentity {
+		recordInfraSuccess(capxmetrics.OpMachinePatch)
+	}
+	return nil
 }
 
 // recoverStickyFailedVMCreate arms a durable create backoff after a confirmed Prism
@@ -2203,8 +2568,11 @@ func (r *NutanixMachineReconciler) recoverStickyFailedVMCreate(rctx *nctx.Machin
 	}
 	if vmUUID != "" {
 		// Identity already recorded — leave the request id alone; adopt/delete own it.
+		// The failed task is settled, so a later reconcile must not re-poll it.
 		log.Info("Prism create task failed but VM UUID is already set; not clearing creation request id",
 			"vmUUID", vmUUID)
+		clearVMCreationTaskID(rctx.NutanixMachine)
+		observeSettledPrismTask(createErr)
 		return createErr
 	}
 
@@ -2215,7 +2583,8 @@ func (r *NutanixMachineReconciler) recoverStickyFailedVMCreate(rctx *nctx.Machin
 		}
 		terminalErr := fmt.Errorf("prism VM create failed %d times; not retrying: %w", failureCount, createErr)
 		setVMProvisionedTaskFailedCondition(rctx, failureCount, 0, createErr)
-		rctx.SetFailureStatus(createErrorFailureReason, terminalErr)
+		observeSettledPrismTask(createErr)
+		setInfraFailure(rctx, capxmetrics.OpVMCreate, createErrorFailureReason, terminalErr)
 		log.Info("Prism VM create exhausted retries; set failureReason",
 			"attempts", failureCount,
 			"failureReason", createErrorFailureReason)
@@ -2228,12 +2597,18 @@ func (r *NutanixMachineReconciler) recoverStickyFailedVMCreate(rctx *nctx.Machin
 	}
 
 	setVMProvisionedTaskFailedCondition(rctx, failureCount, failedVMCreateRetryAfter, createErr)
+	firstTaskSample := observeSettledPrismTask(createErr)
 
 	log.Info("Armed VM create backoff after Prism create task failure; will retry with a new idempotency key",
 		"attempt", failureCount,
 		"maxAttempts", maxFailedVMCreateAttempts,
 		"retryAfter", failedVMCreateRetryAfter.String(),
 		"retryAt", retryAt.UTC().Format(time.RFC3339))
+	// Attempts 1-3 are retryable task failures. The backoff requeue itself is not another attempt,
+	// and neither is a stale-cache reconcile that settles the same failed task again.
+	if firstTaskSample {
+		noteInfraAttempt(rctx, capxmetrics.OpVMCreate, createErr, false)
+	}
 	return &delayedReconcileError{after: failedVMCreateRetryAfter, err: createErr}
 }
 
@@ -2274,15 +2649,24 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 	vmFound, err := FindVM(ctx, convergedClient, rctx.Machine, rctx.NutanixMachine, vmName, effectiveProjectExtID, rctx.PCVersion, nutanixV3Service(rctx))
 	if err != nil {
 		log.Error(err, fmt.Sprintf("error occurred finding VM %s by name or uuid", vmName))
+		noteInfraAttempt(rctx, capxmetrics.OpVMLookup, err, false)
 		return nil, err
+	}
+	if vmFound == nil {
+		recordCreateStepSuccess(rctx, capxmetrics.OpVMLookup)
 	}
 
 	// if VM exists
 	if vmFound != nil {
 		log.Info(fmt.Sprintf("vm %s found with UUID %s", ptr.Deref(vmFound.Name, vmName), rctx.NutanixMachine.Status.VmUUID))
+		creationTaskID := rctx.NutanixMachine.Annotations[VMCreationTaskIDAnnotation]
+		if capxmetrics.ShouldRecordExistingVM(rctx.NutanixMachine.Status.VmUUID, creationTaskID) {
+			capxmetrics.Default().RecordIdempotent(capxmetrics.ResourceNutanixMachine, capxmetrics.OpVMLookup, capxmetrics.ReasonExistingVM)
+		}
 		// QUEUED/RUNNING/CANCELING: do not adopt. Prism lists the VM before the
-		// create task finishes. FAILED/CANCELED with a VM already listed is the
-		// #818 adopt path: record this VM and leave the request-id in place.
+		// create task finishes. A terminal FAILED task sets failureReason. Any other
+		// FAILED/CANCELED with a VM already listed is the #818 adopt path: record
+		// this VM and leave the request-id in place.
 		if taskID := rctx.NutanixMachine.Annotations[VMCreationTaskIDAnnotation]; taskID != "" {
 			log.Info(fmt.Sprintf("vm %s found while create task %s is recorded; polling task before adopting", vmName, taskID))
 			polled, pollErr := r.pollPendingVMCreation(rctx, taskID)
@@ -2292,25 +2676,27 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 			if pollErr == nil {
 				return polled, nil
 			}
+			// A GPU shortage is not terminal: adopt the listed VM, and power-on waits for a GPU.
+			if isPrismTaskFailed(pollErr) && services.ClassifyError(pollErr) == services.ClassTerminal && !isGPUShortage(rctx, pollErr) {
+				// Delete finds the VM only by the persisted UUID. Do not set FailureReason
+				// until that patch succeeds, or reconcile stops and the VM is left in Prism.
+				return nil, r.finishTerminalVMCreate(rctx, vmFound, pollErr)
+			}
 			if !isVMCreationTaskNotFound(pollErr) && !isPrismTaskFailed(pollErr) {
 				return nil, pollErr
 			}
+			if isPrismTaskFailed(pollErr) {
+				observeSettledPrismTask(pollErr)
+			}
+			clearVMCreationTaskID(rctx.NutanixMachine)
 		}
 		// An adopted VM no longer needs a create backoff or a failure count.
 		if clearErr := r.clearVMCreateRecoveryAnnotations(rctx); clearErr != nil {
 			log.Error(clearErr, "failed to clear vm create recovery annotations after adopting existing VM")
 		}
-		if vmFound.ExtId != nil {
-			vmUUID := *vmFound.ExtId
-			patched := rctx.NutanixMachine.DeepCopy()
-			patched.Spec.ProviderID = GenerateProviderID(vmUUID)
-			patched.Status.VmUUID = vmUUID
-			if err := r.patchMachineCopy(rctx, patched); err != nil {
-				log.Error(err, "failed to patch NutanixMachine after adopting existing VM")
-				return nil, err
-			}
-			rctx.NutanixMachine.Spec.ProviderID = patched.Spec.ProviderID
-			rctx.NutanixMachine.Status.VmUUID = patched.Status.VmUUID
+		if err := r.recordVMIdentity(rctx, vmFound); err != nil {
+			log.Error(err, "failed to patch NutanixMachine after adopting existing VM")
+			return nil, err
 		}
 		markVMProvisioned(rctx)
 		return vmFound, nil
@@ -2337,20 +2723,32 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 
 	err = r.validateMachineConfig(rctx, effectiveProject, resourceGroup)
 	if err != nil {
-		rctx.SetFailureStatus(createErrorFailureReason, err)
+		// Failure-domain lookups can hit Prism and must stay retryable. Local spec
+		// errors are terminalError so they still set FailureMessage.
+		if !isRetryableAPIError(err) {
+			setInfraFailure(rctx, capxmetrics.OpMachineConfig, createErrorFailureReason, err)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpMachineConfig, err, false)
+		}
 		return nil, err
 	}
+	recordCreateStepSuccess(rctx, capxmetrics.OpMachineConfig)
 
 	peUUID, subnetUUIDs, err := r.GetSubnetAndPEUUIDs(rctx, effectiveProject, resourceGroup)
 	if err != nil {
 		log.Error(err, fmt.Sprintf("failed to get the config for VM %s.", vmName))
-		rctx.SetFailureStatus(createErrorFailureReason, err)
+		if !isRetryableAPIError(err) {
+			setInfraFailure(rctx, capxmetrics.OpSubnetPE, createErrorFailureReason, err)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpSubnetPE, err, false)
+		}
 		return nil, err
 	}
+	recordCreateStepSuccess(rctx, capxmetrics.OpSubnetPE)
 
 	// Check if VMProfile is set
 	if rctx.NutanixMachine.Spec.VMProfile != nil {
-		return r.deployVMFromProfile(rctx, vmName, peUUID, subnetUUIDs, effectiveProject)
+		return r.deployVMFromProfile(rctx, vmName, peUUID, subnetUUIDs, effectiveProject, requestID)
 	}
 
 	// Traditional VM creation path (without VMProfile)
@@ -2392,7 +2790,9 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 	if _, err := GetOrCreateCategoriesForProject(ctx, rctx.ConvergedClient, defaultCategoryIdentifiers, categoryProjectExtID); err != nil {
 		errorMsg := fmt.Errorf("error occurred while creating category spec for vm %s: %w", vmName, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpCategory, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpCategory, errorMsg, false)
 		}
 		if cerr := r.markClusterCategoryCreationFailed(rctx, errorMsg); cerr != nil {
 			log.Error(cerr, "failed to mark ClusterCategoryCreatedCondition=False on NutanixCluster; continuing")
@@ -2408,7 +2808,9 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 	if err != nil {
 		errorMsg := fmt.Errorf("error occurred while getting category identifiers for vm %s: %w", vmName, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpCategory, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpCategory, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
@@ -2422,67 +2824,80 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 	if err != nil {
 		errorMsg := fmt.Errorf("error occurred while creating category spec for vm %s: %w", vmName, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpCategory, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpCategory, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
 	vm.Categories = categoryReferences
+	recordCreateStepSuccess(rctx, capxmetrics.OpCategory)
 
 	// Set Project in VM Spec before creating VM
 	err = r.addVMToProject(rctx, vm, effectiveProjectExtID)
 	if err != nil {
 		errorMsg := fmt.Errorf("error occurred while trying to add VM %s to project: %w", vmName, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpProjectAssign, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpProjectAssign, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
+	recordCreateStepSuccess(rctx, capxmetrics.OpProjectAssign)
 
-	// Get GPU list
+	// Get GPU list. Skip listing while a prior "no available GPUs" backoff is active
+	// so CAPX does not hammer PE GPU list APIs on every reconcile.
+	if err := errIfGPUWaitBackoffActive(rctx); err != nil {
+		return nil, err
+	}
 	gpus, err := services.GetGPUList(ctx, convergedClient, rctx.NutanixMachine.Spec.GPUs, peUUID, rctx.PCVersion)
 	if err != nil {
-		errorMsg := fmt.Errorf("failed to get the GPU list to create the VM %s: %w", vmName, err)
-		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		}
-		return nil, errorMsg
+		return nil, r.handleGPUListError(rctx, vmName, err)
+	}
+	// Keep the wait count: a GPU listed as free can still be taken before create or
+	// power-on (VMM-30804/VMM-31304), and those retries share the budget. Power-on clears it.
+	if clearErr := r.clearGPUWaitRetryAfter(rctx); clearErr != nil {
+		return nil, fmt.Errorf("failed to clear GPU wait backoff after resolving GPUs for VM %s: %w", vmName, clearErr)
 	}
 	vm.Gpus = gpus
+	recordCreateStepSuccess(rctx, capxmetrics.OpGPU)
 
 	disks, cdRoms, err := getDiskList(rctx, peUUID, effectiveProject, resourceGroup)
 	if err != nil {
 		errorMsg := fmt.Errorf("failed to get the disk list to create the VM %s: %w", vmName, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpDisk, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpDisk, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
 	vm.Disks = disks
 	vm.CdRoms = cdRoms
+	recordCreateStepSuccess(rctx, capxmetrics.OpDisk)
 
 	if err := r.addGuestCustomizationToVM(rctx, vm); err != nil {
 		errorMsg := fmt.Errorf("error occurred while adding guest customization to vm spec: %w", err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		setInfraFailure(rctx, capxmetrics.OpGuestCustomization, createErrorFailureReason, errorMsg)
 		return nil, errorMsg
 	}
+	recordCreateStepSuccess(rctx, capxmetrics.OpGuestCustomization)
 
 	// Set BootType in VM Spec before creating VM
 	err = r.addBootTypeToVM(rctx, vm)
 	if err != nil {
 		errorMsg := fmt.Errorf("error occurred while adding boot type to vm spec: %w", err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		setInfraFailure(rctx, capxmetrics.OpBootType, createErrorFailureReason, errorMsg)
 		return nil, errorMsg
 	}
+	recordCreateStepSuccess(rctx, capxmetrics.OpBootType)
 
 	// Create the actual VM/Machine
 	log.Info(fmt.Sprintf("Creating VM with name %s for cluster %s", vmName, rctx.NutanixCluster.Name))
 	vm, err = createAndWaitForVM(v4Converged.WithRequestID(ctx, requestID), rctx, vm, vmName)
 	if err != nil {
-		adopted, adoptErr := r.adoptVMAfterFailedCreate(rctx, err, effectiveProjectExtID)
-		if adoptErr != nil || adopted != nil {
-			return adopted, adoptErr
-		}
-		return nil, r.recoverStickyFailedVMCreate(rctx, err)
+		return r.handleFailedVMCreate(rctx, err, effectiveProjectExtID)
 	}
 
 	if vm == nil || vm.ExtId == nil {
@@ -2519,6 +2934,171 @@ func (r *NutanixMachineReconciler) getOrCreateVM(rctx *nctx.MachineContext, effe
 	return vm, nil
 }
 
+// handleGPUListError wraps a GetGPUList failure for the create path.
+//
+// When matching GPUs are all in use, CAPX arms a durable wait (same shape as the
+// sticky create backoff from #818): attempts below maxGPUWaitAttempts leave
+// failureReason unset, set VMProvisioned=False/NoAvailableGPUs, and return a
+// delayed reconcile error. The final attempt sets CreateError so MHC cannot
+// recreate forever against the same shortage.
+func (r *NutanixMachineReconciler) handleGPUListError(rctx *nctx.MachineContext, vmName string, err error) error {
+	errorMsg := fmt.Errorf("failed to get the GPU list to create the VM %s: %w", vmName, err)
+	if services.IsNoAvailableGPUs(err) {
+		return r.recoverNoAvailableGPUs(rctx, errorMsg, createErrorFailureReason, false)
+	}
+	if clearErr := r.clearGPUWaitAnnotations(rctx); clearErr != nil {
+		ctrl.LoggerFrom(rctx.Context).Error(clearErr, "failed to clear GPU wait annotations after non-wait GPU list error")
+	}
+	if !isRetryableAPIError(err) {
+		setInfraFailure(rctx, capxmetrics.OpGPU, createErrorFailureReason, errorMsg)
+	} else {
+		noteInfraAttempt(rctx, capxmetrics.OpGPU, errorMsg, false)
+	}
+	return errorMsg
+}
+
+// recoverNoAvailableGPUs arms a durable GPU-wait backoff after matching GPUs are
+// all in use. The fourth observation sets failureReason and does not schedule
+// another wait. settleCreate is set when a VM create already failed for the GPU,
+// so the create request id and task id are dropped in the same patch: reusing
+// the request id would replay the failed task instead of creating again.
+func (r *NutanixMachineReconciler) recoverNoAvailableGPUs(rctx *nctx.MachineContext, gpuErr error, failureReason string, settleCreate bool) error {
+	log := ctrl.LoggerFrom(rctx.Context)
+	failureCount := gpuWaitFailureCount(rctx.NutanixMachine) + 1
+
+	if failureCount >= maxGPUWaitAttempts {
+		if persistErr := r.persistGPUWaitBackoff(rctx, nil, failureCount, settleCreate); persistErr != nil {
+			return fmt.Errorf("failed to persist GPU wait failure count: %w (gpu error: %v)", persistErr, gpuErr)
+		}
+		terminalErr := fmt.Errorf("no available GPUs after %d attempts; not retrying: %w", failureCount, gpuErr)
+		setNoAvailableGPUsCondition(rctx, failureCount, 0, terminalErr)
+		if settleCreate {
+			observeSettledPrismTask(gpuErr)
+		}
+		setInfraFailure(rctx, capxmetrics.OpGPU, failureReason, terminalErr)
+		log.Info("GPU wait exhausted retries; set failureReason",
+			"attempts", failureCount,
+			"failureReason", failureReason)
+		return terminalErr
+	}
+
+	retryAt := nowFunc().Add(gpuWaitRetryAfter)
+	if persistErr := r.persistGPUWaitBackoff(rctx, &retryAt, failureCount, settleCreate); persistErr != nil {
+		return fmt.Errorf("failed to persist GPU wait backoff: %w (gpu error: %v)", persistErr, gpuErr)
+	}
+	setNoAvailableGPUsCondition(rctx, failureCount, gpuWaitRetryAfter, gpuErr)
+	firstSample := true
+	if settleCreate {
+		// The failed create task was dropped in the patch above. A stale-cache reconcile
+		// that re-polls that same task must not count another GPU attempt.
+		firstSample = observeSettledPrismTask(gpuErr)
+	}
+	log.Info("Armed GPU wait backoff after no available GPUs; will retry",
+		"attempt", failureCount,
+		"maxAttempts", maxGPUWaitAttempts,
+		"retryAfter", gpuWaitRetryAfter.String(),
+		"retryAt", retryAt.UTC().Format(time.RFC3339))
+	if firstSample {
+		noteInfraAttempt(rctx, capxmetrics.OpGPU, gpuErr, false)
+	}
+	return &delayedReconcileError{after: gpuWaitRetryAfter, err: gpuErr}
+}
+
+func setNoAvailableGPUsCondition(rctx *nctx.MachineContext, attempt int, retryAfter time.Duration, gpuErr error) {
+	var msg string
+	if attempt >= maxGPUWaitAttempts {
+		msg = fmt.Sprintf("no available GPUs after %d attempts; not retrying: %v", attempt, gpuErr)
+	} else {
+		msg = fmt.Sprintf("no available GPUs (attempt %d/%d); will retry after %s: %v", attempt, maxGPUWaitAttempts, retryAfter, gpuErr)
+	}
+	v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.NoAvailableGPUs, capiv1beta1.ConditionSeverityWarning, "%s", msg)
+	v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+		Type:    string(infrav1.VMProvisionedCondition),
+		Status:  metav1.ConditionFalse,
+		Reason:  infrav1.NoAvailableGPUs,
+		Message: msg,
+	})
+}
+
+// persistGPUWaitBackoff records a "no available GPUs" observation. retryAt nil
+// means retries are exhausted (clear retry-after, keep the count). settleCreate
+// also drops the create request id and task id; see recoverNoAvailableGPUs.
+func (r *NutanixMachineReconciler) persistGPUWaitBackoff(rctx *nctx.MachineContext, retryAt *time.Time, failureCount int, settleCreate bool) error {
+	apply := func(machine *infrav1.NutanixMachine) {
+		if machine.Annotations == nil {
+			machine.Annotations = map[string]string{}
+		}
+		machine.Annotations[GPUWaitFailureCountAnnotation] = strconv.Itoa(failureCount)
+		if retryAt != nil {
+			machine.Annotations[GPUWaitRetryAfterAnnotation] = retryAt.UTC().Format(time.RFC3339)
+		} else {
+			delete(machine.Annotations, GPUWaitRetryAfterAnnotation)
+		}
+		if settleCreate {
+			delete(machine.Annotations, VMCreationRequestIDAnnotation)
+			delete(machine.Annotations, VMCreationTaskIDAnnotation)
+		}
+	}
+
+	patched := rctx.NutanixMachine.DeepCopy()
+	apply(patched)
+	if err := r.Patch(rctx.Context, patched, client.MergeFrom(rctx.NutanixMachine)); err != nil {
+		return err
+	}
+	apply(rctx.NutanixMachine)
+	return nil
+}
+
+// clearGPUWaitRetryAfter removes an expired GPU wait backoff and keeps the count.
+func (r *NutanixMachineReconciler) clearGPUWaitRetryAfter(rctx *nctx.MachineContext) error {
+	if rctx.NutanixMachine.Annotations[GPUWaitRetryAfterAnnotation] == "" {
+		return nil
+	}
+	patched := rctx.NutanixMachine.DeepCopy()
+	delete(patched.Annotations, GPUWaitRetryAfterAnnotation)
+	if err := r.Patch(rctx.Context, patched, client.MergeFrom(rctx.NutanixMachine)); err != nil {
+		return err
+	}
+	delete(rctx.NutanixMachine.Annotations, GPUWaitRetryAfterAnnotation)
+	return nil
+}
+
+// clearGPUWaitAnnotations removes GPU wait backoff/count after the VM powers on
+// with its GPUs, or a non-wait GPU list failure replaces the wait path.
+func (r *NutanixMachineReconciler) clearGPUWaitAnnotations(rctx *nctx.MachineContext) error {
+	if rctx.NutanixMachine.Annotations[GPUWaitRetryAfterAnnotation] == "" &&
+		rctx.NutanixMachine.Annotations[GPUWaitFailureCountAnnotation] == "" {
+		return nil
+	}
+
+	patched := rctx.NutanixMachine.DeepCopy()
+	delete(patched.Annotations, GPUWaitRetryAfterAnnotation)
+	delete(patched.Annotations, GPUWaitFailureCountAnnotation)
+	if err := r.Patch(rctx.Context, patched, client.MergeFrom(rctx.NutanixMachine)); err != nil {
+		return err
+	}
+	delete(rctx.NutanixMachine.Annotations, GPUWaitRetryAfterAnnotation)
+	delete(rctx.NutanixMachine.Annotations, GPUWaitFailureCountAnnotation)
+	return nil
+}
+
+// errIfGPUWaitBackoffActive returns a delayed reconcile error when a previous
+// "no available GPUs" observation is still within its backoff window.
+func errIfGPUWaitBackoffActive(rctx *nctx.MachineContext) error {
+	remaining, ok := remainingGPUWaitBackoff(rctx.NutanixMachine, nowFunc())
+	if !ok {
+		return nil
+	}
+	log := ctrl.LoggerFrom(rctx.Context)
+	log.Info("GPU wait backoff in effect; skipping PE GPU list",
+		"remaining", remaining.String(),
+		"retryAt", rctx.NutanixMachine.Annotations[GPUWaitRetryAfterAnnotation])
+	return &delayedReconcileError{
+		after: remaining,
+		err:   fmt.Errorf("%w: waiting %s before retrying GPU list", services.ErrNoAvailableGPUs, remaining.Round(time.Second)),
+	}
+}
+
 func markVMProvisioned(rctx *nctx.MachineContext) {
 	v1beta1conditions.MarkTrue(rctx.NutanixMachine, infrav1.VMProvisionedCondition)
 	v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
@@ -2536,7 +3116,8 @@ func markVMProvisioned(rctx *nctx.MachineContext) {
 // Return contract:
 //   - task SUCCEEDED: resolves and returns the created VM.
 //   - task FAILED/CANCELED: returns an isPrismTaskFailed error without setting failureReason.
-//     Callers hand this to #818 (adoptVMAfterFailedCreate / recoverStickyFailedVMCreate).
+//     The task UUID stays on the machine; callers pass the error to handleFailedVMCreate,
+//     which clears it once the outcome is recorded.
 //   - task CANCELING, QUEUED/RUNNING, or status not yet observable: returns errVMCreationInProgress
 //     so the caller requeues. The task UUID is stored on the machine for the next poll.
 func createAndWaitForVM(ctx context.Context, rctx *nctx.MachineContext, vm *vmmconfig.Vm, vmName string) (*vmmconfig.Vm, error) {
@@ -2551,6 +3132,7 @@ func createAndWaitForVM(ctx context.Context, rctx *nctx.MachineContext, vm *vmmc
 	// Record the task before the status check. The deferred reconcile patch persists it when
 	// this returns in progress, so the next reconcile can poll the task without CreateAsync.
 	setVMCreationTaskID(rctx.NutanixMachine, taskUUID)
+	markCreateSubmitted(rctx.NutanixMachine)
 
 	// Check the task status a single time instead of blocking in a wait loop. The Operation's
 	// own cached status is not advanced until Wait() runs, so query the task directly.
@@ -2558,7 +3140,9 @@ func createAndWaitForVM(ctx context.Context, rctx *nctx.MachineContext, vm *vmmc
 	if err != nil {
 		// Treat a transient failure to read the task as "still in progress". The task UUID is
 		// already on the machine, so the next reconcile polls it instead of creating again.
+		// The Get failure is still an operation error. It is not a task state and has no duration.
 		log.Info(fmt.Sprintf("failed to get VM creation task %s for VM %s; will requeue: %v", taskUUID, vmName, err))
+		noteInfraAttempt(rctx, capxmetrics.OpVMCreate, err, false)
 		return nil, errVMCreationInProgress
 	}
 	if task == nil || task.Status == nil {
@@ -2578,10 +3162,13 @@ func createAndWaitForVM(ctx context.Context, rctx *nctx.MachineContext, vm *vmmc
 		if len(createdVMs) != 1 || createdVMs[0] == nil {
 			clearVMCreationTaskID(rctx.NutanixMachine)
 			errorMsg := fmt.Errorf("failed to create VM %s: operation completed but expected exactly 1 VM, got %d", vmName, len(createdVMs))
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpVMCreate, createErrorFailureReason, errorMsg)
 			return nil, errorMsg
 		}
 		clearVMCreationTaskID(rctx.NutanixMachine)
+		if observeTerminalPrismTask(capxmetrics.OpVMCreate, task, capxmetrics.ResultSuccess) {
+			recordInfraSuccess(capxmetrics.OpVMCreate)
+		}
 		return createdVMs[0], nil
 	case prismModels.TASKSTATUS_CANCELING:
 		// Not terminal. Recovery would clear the request-id and a later
@@ -2589,19 +3176,16 @@ func createAndWaitForVM(ctx context.Context, rctx *nctx.MachineContext, vm *vmmc
 		log.Info(fmt.Sprintf("VM creation task %s for VM %s is CANCELING; requeueing", taskUUID, vmName))
 		return nil, errVMCreationInProgress
 	case prismModels.TASKSTATUS_FAILED, prismModels.TASKSTATUS_CANCELED:
-		// #818 owns this failure. Do not SetFailureStatus here: reconcileNormal
-		// stops when failureReason is set, which skips adoptVMAfterFailedCreate
-		// and the 4-attempt backoff, and leaves the request-id annotation set.
-		// The error text must match isPrismTaskFailed.
-		clearVMCreationTaskID(rctx.NutanixMachine)
+		// Do not observe the task here. The task id stays until handleFailedVMCreate
+		// settles the outcome, and a lookup error keeps it for the next poll.
 		var taskErr error
 		if *task.Status == prismModels.TASKSTATUS_CANCELED {
 			taskErr = fmt.Errorf("task %s was canceled: %w", taskUUID, converged.ErrTaskFailed)
 		} else {
-			taskErr = fmt.Errorf("task %s failed: %w", taskUUID, converged.ErrTaskFailed)
+			taskErr = taskFailedErrorFromPrismTask(taskUUID, task)
 		}
 		taskErr = enrichTaskErrorWithFailedSubtasks(ctx, convergedClient, taskUUID, taskErr)
-		return nil, fmt.Errorf("failed to create VM %s: %w", vmName, taskErr)
+		return nil, withPrismTaskSample(fmt.Errorf("failed to create VM %s: %w", vmName, taskErr), capxmetrics.OpVMCreate, capxmetrics.ResultError, task)
 	default:
 		log.Info(fmt.Sprintf("VM creation task %s for VM %s is %s; requeueing to re-check on a later reconcile", taskUUID, vmName, task.Status.GetName()))
 		return nil, errVMCreationInProgress
@@ -2613,8 +3197,10 @@ func createAndWaitForVM(ctx context.Context, rctx *nctx.MachineContext, vm *vmmc
 // Return contract:
 //   - task still QUEUED/RUNNING/CANCELING, or a transient Tasks.Get error: errVMCreationInProgress.
 //   - task not found: errVMCreationTaskNotFound, with the annotation cleared.
-//   - task FAILED/CANCELED: an isPrismTaskFailed error without failureReason; annotation cleared.
-//     Callers hand this to #818 (adopt if a VM exists, otherwise backoff/retry).
+//   - task FAILED/CANCELED: an isPrismTaskFailed error without failureReason. The annotation
+//     is kept so a reconcile that errors before classifying re-polls the same task.
+//     Callers classify it via handleFailedVMCreate (terminal, adopt, or sticky backoff),
+//     which clears the annotation once the outcome is recorded.
 //   - task SUCCEEDED: the created VM, with providerID and vmUUID set and the annotation cleared.
 func (r *NutanixMachineReconciler) pollPendingVMCreation(rctx *nctx.MachineContext, taskUUID string) (*vmmconfig.Vm, error) {
 	ctx := rctx.Context
@@ -2627,11 +3213,14 @@ func (r *NutanixMachineReconciler) pollPendingVMCreation(rctx *nctx.MachineConte
 	task, err := rctx.ConvergedClient.Tasks.Get(ctx, taskUUID)
 	if err != nil {
 		if converged.IsNotFound(err) {
+			// Same as delete: a missing task UUID falls through to VM lookup.
+			// It is not a retryable vm_create failure.
 			log.Info(fmt.Sprintf("VM creation task %s for VM %s was not found; falling back to VM lookup and create", taskUUID, vmName))
 			clearVMCreationTaskID(rctx.NutanixMachine)
 			return nil, errVMCreationTaskNotFound
 		}
 		log.Info(fmt.Sprintf("failed to get VM creation task %s for VM %s; will requeue: %v", taskUUID, vmName, err))
+		noteInfraAttempt(rctx, capxmetrics.OpVMCreate, err, false)
 		return nil, errVMCreationInProgress
 	}
 	if task == nil || task.Status == nil {
@@ -2646,24 +3235,26 @@ func (r *NutanixMachineReconciler) pollPendingVMCreation(rctx *nctx.MachineConte
 			return nil, err
 		}
 		if err := r.adoptCreatedVM(rctx, vm); err != nil {
+			noteInfraAttempt(rctx, capxmetrics.OpMachinePatch, err, false)
 			return nil, err
+		}
+		if observeTerminalPrismTask(capxmetrics.OpVMCreate, task, capxmetrics.ResultSuccess) {
+			recordInfraSuccess(capxmetrics.OpVMCreate)
 		}
 		return vm, nil
 	case prismModels.TASKSTATUS_CANCELING:
 		log.Info(fmt.Sprintf("VM creation task %s for VM %s is CANCELING; requeueing", taskUUID, vmName))
 		return nil, errVMCreationInProgress
 	case prismModels.TASKSTATUS_FAILED, prismModels.TASKSTATUS_CANCELED:
-		// Same contract as createAndWaitForVM: callers hand this to #818.
-		// Do not SetFailureStatus.
-		clearVMCreationTaskID(rctx.NutanixMachine)
+		// Same contract as createAndWaitForVM: observe only after the outcome is settled.
 		var taskErr error
 		if *task.Status == prismModels.TASKSTATUS_CANCELED {
 			taskErr = fmt.Errorf("task %s was canceled: %w", taskUUID, converged.ErrTaskFailed)
 		} else {
-			taskErr = fmt.Errorf("task %s failed: %w", taskUUID, converged.ErrTaskFailed)
+			taskErr = taskFailedErrorFromPrismTask(taskUUID, task)
 		}
 		taskErr = enrichTaskErrorWithFailedSubtasks(ctx, rctx.ConvergedClient, taskUUID, taskErr)
-		return nil, fmt.Errorf("failed to create VM %s: %w", vmName, taskErr)
+		return nil, withPrismTaskSample(fmt.Errorf("failed to create VM %s: %w", vmName, taskErr), capxmetrics.OpVMCreate, capxmetrics.ResultError, task)
 	default:
 		log.Info(fmt.Sprintf("VM creation task %s for VM %s is %s; requeueing to re-check on a later reconcile", taskUUID, vmName, task.Status.GetName()))
 		return nil, errVMCreationInProgress
@@ -2734,19 +3325,28 @@ func (r *NutanixMachineReconciler) adoptCreatedVM(rctx *nctx.MachineContext, vm 
 	rctx.NutanixMachine.Status.VmUUID = patched.Status.VmUUID
 	markVMProvisioned(rctx)
 	clearVMCreationTaskID(rctx.NutanixMachine)
+	recordInfraSuccess(capxmetrics.OpMachinePatch)
 	return nil
 }
 
 func vmCreateFailure(rctx *nctx.MachineContext, vmName string, err error) error {
-	errorMsg := fmt.Errorf("failed to create VM %s: %w", vmName, err)
-	if !isRetryableAPIError(err) {
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+	wrapped := fmt.Errorf("failed to create VM %s: %w", vmName, err)
+	switch services.ClassifyError(err) {
+	case services.ClassAccepted:
+		// Caller runs FindVM. Do not set failureReason yet.
+		return wrapped
+	case services.ClassTerminal:
+		setInfraFailure(rctx, capxmetrics.OpVMCreate, createErrorFailureReason, wrapped)
+		return wrapped
+	default:
+		// retriable / unknown: leave failureReason unset, but record the attempt
+		noteInfraAttempt(rctx, capxmetrics.OpVMCreate, wrapped, false)
+		return wrapped
 	}
-	return errorMsg
 }
 
 // deployVMFromProfile deploys a VM from a VM profile
-func (r *NutanixMachineReconciler) deployVMFromProfile(rctx *nctx.MachineContext, vmName string, peUUID string, subnetUUIDs []string, effectiveProject *nctx.ProjectInfo) (*vmmconfig.Vm, error) {
+func (r *NutanixMachineReconciler) deployVMFromProfile(rctx *nctx.MachineContext, vmName string, peUUID string, subnetUUIDs []string, effectiveProject *nctx.ProjectInfo, requestID string) (*vmmconfig.Vm, error) {
 	ctx := rctx.Context
 	log := ctrl.LoggerFrom(ctx)
 	convergedClient := rctx.ConvergedClient
@@ -2764,32 +3364,38 @@ func (r *NutanixMachineReconciler) deployVMFromProfile(rctx *nctx.MachineContext
 	deployParamsJSON, err := json.MarshalIndent(deployParams, "", "  ")
 	if err != nil {
 		errorMsg := fmt.Errorf("failed to marshal deploy params: %w", err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
 		return nil, err
 	}
-	// Deploy VM from profile using DeployVmWithVmProfile
+	// Deploy VM from profile using DeployVmWithVmProfile. Pass the same
+	// vm-creation request-id used for traditional CreateVm so retries replay
+	// the original deploy instead of creating a duplicate VM.
 	log.Info(fmt.Sprintf("Deploying VM with name %s from profile %s for cluster %s: %s", vmName, vmProfileUUID, rctx.NutanixCluster.Name, deployParamsJSON))
-	vmOp, err := convergedClient.VMProfiles.DeployVmWithVmProfile(ctx, vmProfileUUID, deployParams)
+	vmOp, err := convergedClient.VMProfiles.DeployVmWithVmProfile(v4Converged.WithRequestID(ctx, requestID), vmProfileUUID, deployParams)
 	if err != nil {
 		errorMsg := fmt.Errorf("failed to deploy VM %s from profile %s. error: %w", vmName, vmProfileUUID, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpVMProfile, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
 
 	// Wait for the operation to complete
-	vmCreatedList, err := vmOp.Wait(ctx)
+	vmCreatedList, err := waitForConvergedOperation(ctx, convergedClient, vmOp)
 	if err != nil {
 		errorMsg := fmt.Errorf("failed to wait for VM %s deployment from profile %s. error: %w", vmName, vmProfileUUID, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpVMProfile, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
 	if len(vmCreatedList) == 0 {
 		errorMsg := fmt.Errorf("no VM returned from deployment operation for VM %s from profile %s", vmName, vmProfileUUID)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
 		return nil, errorMsg
 	}
 	vm := vmCreatedList[0]
@@ -2849,10 +3455,13 @@ func (r *NutanixMachineReconciler) addCustomAttributes(rctx *nctx.MachineContext
 	if err != nil {
 		errMsg := fmt.Errorf("failed to update custom attributes on VM %s with UUID %s: %w", vmName, vmUUID, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errMsg)
+			setInfraFailure(rctx, capxmetrics.OpCustomAttributes, createErrorFailureReason, errMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpCustomAttributes, errMsg, false)
 		}
 		return errMsg
 	}
+	recordInfraSuccess(capxmetrics.OpCustomAttributes)
 	return nil
 }
 
@@ -2866,15 +3475,18 @@ func (r *NutanixMachineReconciler) getVMProfileForDeploy(rctx *nctx.MachineConte
 	if err != nil {
 		errorMsg := fmt.Errorf("failed to validate VM profile for VM %s: %w", vmName, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpVMProfile, errorMsg, false)
 		}
 		return nil, "", errorMsg
 	}
 	if vmProfile.ExtId == nil {
 		errorMsg := fmt.Errorf("VM profile has no UUID")
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
 		return nil, "", errorMsg
 	}
+	recordCreateStepSuccess(rctx, capxmetrics.OpVMProfile)
 	vmProfileUUID := *vmProfile.ExtId
 	log.Info(fmt.Sprintf("VM profile validated with UUID %s", vmProfileUUID))
 	return vmProfile, vmProfileUUID, nil
@@ -2918,7 +3530,9 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 	if _, err := GetOrCreateCategoriesForProject(ctx, convergedClient, defaultCategoryIdentifiers, categoryProjectExtID); err != nil {
 		errorMsg := fmt.Errorf("error occurred while creating category spec for vm %s: %w", vmName, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpVMProfile, errorMsg, false)
 		}
 		if cerr := r.markClusterCategoryCreationFailed(rctx, errorMsg); cerr != nil {
 			ctrl.LoggerFrom(ctx).Error(cerr, "failed to mark ClusterCategoryCreatedCondition=False on NutanixCluster; continuing")
@@ -2939,7 +3553,9 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 	if err != nil {
 		errorMsg := fmt.Errorf("error occurred while getting category identifiers for vm %s: %w", vmName, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpVMProfile, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
@@ -2953,7 +3569,9 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 	if err != nil {
 		errorMsg := fmt.Errorf("error occurred while creating category spec for vm %s: %w", vmName, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpVMProfile, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
@@ -2966,17 +3584,15 @@ func (r *NutanixMachineReconciler) buildDeployParamsFromProfile(
 
 	deployDisks, err := getVmProfileDeployDisks(rctx, effectiveProject)
 	if err != nil {
-		errorMsg := fmt.Errorf("failed to get the disk list to create the VM %s: %w", vmName, err)
-		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
-		}
-		return nil, err
+		// Image lookup already recorded this failure. Recording it again as
+		// vm_profile would count one disk error as two operation samples.
+		return nil, fmt.Errorf("failed to get the disk list to create the VM %s: %w", vmName, err)
 	}
 	deployParams.Disks = deployDisks
 
 	if err := r.addGuestCustomizationToDeployParams(rctx, deployParams); err != nil {
 		errorMsg := fmt.Errorf("error occurred while adding guest customization to vm spec: %w", err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		setInfraFailure(rctx, capxmetrics.OpVMProfile, createErrorFailureReason, errorMsg)
 		return nil, err
 	}
 
@@ -2996,34 +3612,71 @@ func (r *NutanixMachineReconciler) buildDeployNicsFromProfile(
 		log.Info("vmProfile has no NICs defined; cannot map vmProfileNicExtId")
 		return nil, nil
 	}
-	if len(subnetUUIDs) > len(vmProfile.VmConfiguration.Nics) {
-		log.Info(fmt.Sprintf("vmProfile has %d NICs but %d subnets provided; cannot map vmProfileNicExtId", len(vmProfile.VmConfiguration.Nics), len(subnetUUIDs)))
-		err := fmt.Errorf("vmProfile has %d NICs but %d subnets provided; cannot map vmProfileNicExtId", len(vmProfile.VmConfiguration.Nics), len(subnetUUIDs))
-		rctx.SetFailureStatus(createErrorFailureReason, err)
+	profileNics := vmProfile.VmConfiguration.Nics
+	if len(subnetUUIDs) > len(profileNics) {
+		log.Info(fmt.Sprintf("vmProfile has %d NICs but %d subnets provided; cannot map vmProfileNicExtId", len(profileNics), len(subnetUUIDs)))
+		err := fmt.Errorf("vmProfile has %d NICs but %d subnets provided; cannot map vmProfileNicExtId", len(profileNics), len(subnetUUIDs))
+		setInfraFailure(rctx, capxmetrics.OpProfileNIC, createErrorFailureReason, err)
 		return nil, err
 	}
 
-	nics := make([]vmmconfig.VmProfileDeployVmNic, len(subnetUUIDs))
-	for idx, subnetUUID := range subnetUUIDs {
-		profileNic := vmProfile.VmConfiguration.Nics[idx]
+	subnetByProfileNic := assignSubnetsToProfileNics(profileNics, subnetUUIDs)
+
+	nics := make([]vmmconfig.VmProfileDeployVmNic, 0, len(profileNics))
+	for idx, profileNic := range profileNics {
+		subnetUUID, hasSubnet := subnetByProfileNic[idx]
+		if !hasSubnet && profileNicRequiresSubnet(profileNic) {
+			continue
+		}
 		if profileNic.ExtId == nil || *profileNic.ExtId == "" {
 			err := fmt.Errorf("vmProfile NIC extId missing for nic index %d", idx)
-			rctx.SetFailureStatus(createErrorFailureReason, err)
+			setInfraFailure(rctx, capxmetrics.OpProfileNIC, createErrorFailureReason, err)
 			return nil, err
 		}
 
 		vmNic := vmmconfig.NewVmProfileDeployVmNic()
-		subnetRef := vmmconfig.NewSubnetReference()
-		subnetRef.ExtId = &subnetUUID
-		vmNic.Subnet = subnetRef
-		// Carry the NIC extId from the profile so AHV accepts the deploy payload
+		if hasSubnet {
+			subnetRef := vmmconfig.NewSubnetReference()
+			subnetRef.ExtId = ptr.To(subnetUUID)
+			vmNic.Subnet = subnetRef
+		}
+
 		vmNic.VmProfileNicExtId = profileNic.ExtId
 
-		nics[idx] = *vmNic
+		nics = append(nics, *vmNic)
 	}
 
 	r.logProfileNicMapping(log, vmProfile, nics)
 	return nics, nil
+}
+
+// profileNicRequiresSubnet reports whether a VM profile NIC can only be deployed when
+// given a subnet. DP-offload NICs are backed by a NIC profile and can be deployed
+// without one; every other NIC is treated as a regular virtual ethernet NIC.
+func profileNicRequiresSubnet(nic vmmconfig.VmProfileNic) bool {
+	_, isDpOffload := nic.GetBackingInfo().(vmmconfig.VmProfileDpOffloadNicBackingInfo)
+	return !isDpOffload
+}
+
+// assignSubnetsToProfileNics maps the machine subnets, in order, onto VM profile NIC
+// indexes. Subnets go to the NICs that require one first, so the machine's subnets
+// land on regular NICs regardless of where DP-offload NICs sit in the profile. Any
+// remaining subnets then go to the NICs that do not require one.
+func assignSubnetsToProfileNics(profileNics []vmmconfig.VmProfileNic, subnetUUIDs []string) map[int]string {
+	assigned := make(map[int]string, len(subnetUUIDs))
+	next := 0
+	for _, requiresSubnet := range []bool{true, false} {
+		for idx, nic := range profileNics {
+			if next == len(subnetUUIDs) {
+				return assigned
+			}
+			if profileNicRequiresSubnet(nic) == requiresSubnet {
+				assigned[idx] = subnetUUIDs[next]
+				next++
+			}
+		}
+	}
+	return assigned
 }
 
 func (r *NutanixMachineReconciler) logProfileNicMapping(
@@ -3116,34 +3769,65 @@ func (r *NutanixMachineReconciler) powerOnVM(rctx *nctx.MachineContext, vmUUID, 
 		effectiveProjectExtID = effectiveProject.ExtID
 	}
 
+	// AHV assigns GPUs at power-on, so a GPU taken after GetGPUList shows up here.
+	if err := errIfGPUWaitBackoffActive(rctx); err != nil {
+		return nil, err
+	}
+
 	log.Info(fmt.Sprintf("Powering on VM %s", vmName))
 	powerOnTask, err := convergedClient.VMs.PowerOnVM(ctx, vmUUID)
 	if err != nil {
-		errMsg := fmt.Errorf("error occured while powering on VM %s: %w", vmName, err)
-		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(powerOnErrorFailureReason, errMsg)
-		}
-		return nil, errMsg
+		return nil, r.powerOnFailure(rctx, fmt.Errorf("error occured while powering on VM %s: %w", vmName, err), err)
 	}
-	_, err = powerOnTask.Wait(ctx)
+	// The power-on wait does not return the task struct, so the duration is wall clock.
+	// Canceled versus failed is Operation.Status, not the error text.
+	waitStarted := time.Now()
+	_, err = waitForConvergedOperation(ctx, convergedClient, powerOnTask)
+	waited := time.Since(waitStarted)
 	if err != nil {
-		errMsg := fmt.Errorf("error occured while waiting for VM %s to power on: %w", vmName, err)
-		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(powerOnErrorFailureReason, errMsg)
+		if powerOnTask != nil {
+			observePowerOnTaskFailure(powerOnTask.Status(), waited, err)
 		}
-		return nil, errMsg
+		return nil, r.powerOnFailure(rctx, fmt.Errorf("error occured while waiting for VM %s to power on: %w", vmName, err), err)
 	}
+	if clearErr := r.clearGPUWaitAnnotations(rctx); clearErr != nil {
+		log.Error(clearErr, "failed to clear GPU wait annotations after VM power on")
+	}
+	capxmetrics.Default().ObservePrismTask(capxmetrics.ResourceNutanixMachine, capxmetrics.OpPowerOn, capxmetrics.StateSucceeded, waited, true)
+	recordInfraSuccess(capxmetrics.OpPowerOn)
 
 	log.Info(fmt.Sprintf("Fetching VM %s after power on", vmName))
 	vm, err := FindVMByUUID(ctx, convergedClient, vmUUID, effectiveProjectExtID, rctx.PCVersion)
 	if err != nil {
 		errorMsg := fmt.Errorf("error occurred while getting VM %s after power on: %w", vmName, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(powerOnErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpVMLookup, powerOnErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpVMLookup, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
 	return vm, nil
+}
+
+// isGPUShortage reports whether err is a GPU shortage for this machine. VMM-31304
+// covers any PCIe device, so it only counts for machines that request GPUs.
+func isGPUShortage(rctx *nctx.MachineContext, err error) bool {
+	return len(rctx.NutanixMachine.Spec.GPUs) > 0 && services.IsGPUInsufficientResources(err)
+}
+
+// powerOnFailure turns a GPU shortage into the #826 GPU wait, and otherwise sets
+// PowerOnError for non-retryable errors.
+func (r *NutanixMachineReconciler) powerOnFailure(rctx *nctx.MachineContext, errMsg, err error) error {
+	if isGPUShortage(rctx, err) {
+		return r.recoverNoAvailableGPUs(rctx, fmt.Errorf("%w: %w", services.ErrNoAvailableGPUs, errMsg), powerOnErrorFailureReason, false)
+	}
+	if !isRetryableAPIError(err) {
+		setInfraFailure(rctx, capxmetrics.OpPowerOn, powerOnErrorFailureReason, errMsg)
+	} else {
+		noteInfraAttempt(rctx, capxmetrics.OpPowerOn, errMsg, false)
+	}
+	return errMsg
 }
 
 func (r *NutanixMachineReconciler) addGuestCustomizationToVM(rctx *nctx.MachineContext, vm *vmmconfig.Vm) error {
@@ -3218,18 +3902,26 @@ func getVmProfileDeployDisks(rctx *nctx.MachineContext, effectiveProject *nctx.P
 			rctx.PCVersion,
 		)
 	} else {
-		return nil, fmt.Errorf("image must be specified for VM profile deploy")
+		err := services.NewTerminalError("image must be specified for VM profile deploy")
+		setInfraFailure(rctx, capxmetrics.OpImage, createErrorFailureReason, err)
+		return nil, err
 	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to get system disk image %q: %w", rctx.NutanixMachine.Spec.Image, err)
+		errorMsg := fmt.Errorf("failed to get system disk image %q: %w", rctx.NutanixMachine.Spec.Image, err)
+		noteImageLookup(rctx, errorMsg)
+		return nil, errorMsg
 	}
 	markedForDeletion, err := services.ImageMarkedForDeletion(rctx.Context, rctx.ConvergedClient, nodeOSImage)
 	if err != nil {
+		noteImageLookup(rctx, err)
 		return nil, err
 	}
 	if markedForDeletion {
-		return nil, fmt.Errorf("system disk image %s is being deleted", *nodeOSImage.ExtId)
+		err := fmt.Errorf("system disk image %s is being deleted", *nodeOSImage.ExtId)
+		setInfraFailure(rctx, capxmetrics.OpImage, createErrorFailureReason, err)
+		return nil, err
 	}
+	recordCreateStepSuccess(rctx, capxmetrics.OpImage)
 
 	systemDiskSizeInBytes := rctx.NutanixMachine.Spec.SystemDiskSize.Value()
 
@@ -3240,6 +3932,7 @@ func getVmProfileDeployDisks(rctx *nctx.MachineContext, effectiveProject *nctx.P
 	imgRef := *vmmconfig.NewVmProfileDeployVmDiskImageDataSourceReference()
 	imgRef.ImageExtId = nodeOSImage.ExtId
 	if err := ds.SetReference(imgRef); err != nil {
+		setInfraFailure(rctx, capxmetrics.OpImage, createErrorFailureReason, err)
 		return nil, err
 	}
 	// Clear discriminator fields to avoid schema validation errors
@@ -3248,11 +3941,25 @@ func getVmProfileDeployDisks(rctx *nctx.MachineContext, effectiveProject *nctx.P
 
 	deployDisk := vmmconfig.NewVmProfileDeployVmDisk()
 	if err := deployDisk.SetBackingInfo(backing); err != nil {
+		setInfraFailure(rctx, capxmetrics.OpImage, createErrorFailureReason, err)
 		return nil, err
 	}
 	deployDisk.BackingInfoItemDiscriminator_ = nil
 
 	return []vmmconfig.VmProfileDeployVmDisk{*deployDisk}, nil
+}
+
+// noteImageLookup records one image lookup failure.
+// A retryable API error stays retryable. Anything else sets FailureReason.
+func noteImageLookup(rctx *nctx.MachineContext, err error) {
+	if err == nil {
+		return
+	}
+	if isRetryableAPIError(err) {
+		noteInfraAttempt(rctx, capxmetrics.OpImage, err, false)
+		return
+	}
+	setInfraFailure(rctx, capxmetrics.OpImage, createErrorFailureReason, err)
 }
 
 func getDiskList(rctx *nctx.MachineContext, peUUID string, effectiveProject *nctx.ProjectInfo, resourceGroup *multidomainModels.ResourceGroup) ([]vmmconfig.Disk, []vmmconfig.CdRom, error) {
@@ -3310,7 +4017,9 @@ func getSystemDisk(rctx *nctx.MachineContext, effectiveProject *nctx.ProjectInfo
 	if err != nil {
 		errorMsg := fmt.Errorf("failed to get system disk image %q: %w", rctx.NutanixMachine.Spec.Image, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpImage, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpImage, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
@@ -3319,19 +4028,21 @@ func getSystemDisk(rctx *nctx.MachineContext, effectiveProject *nctx.ProjectInfo
 	// failure separately.
 	markedForDeletion, err := services.ImageMarkedForDeletion(rctx.Context, rctx.ConvergedClient, nodeOSImage)
 	if err != nil {
+		noteImageLookup(rctx, err)
 		return nil, err
 	}
 	if markedForDeletion {
 		err := fmt.Errorf("system disk image %s is being deleted", *nodeOSImage.ExtId)
-		rctx.SetFailureStatus(createErrorFailureReason, err)
+		setInfraFailure(rctx, capxmetrics.OpImage, createErrorFailureReason, err)
 		return nil, err
 	}
+	recordCreateStepSuccess(rctx, capxmetrics.OpImage)
 
 	systemDiskSizeInBytes := rctx.NutanixMachine.Spec.SystemDiskSize.Value()
 	systemDisk, err := services.CreateSystemDiskSpec(*nodeOSImage.ExtId, systemDiskSizeInBytes)
 	if err != nil {
 		errorMsg := fmt.Errorf("error occurred while creating system disk spec: %w", err)
-		rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+		setInfraFailure(rctx, capxmetrics.OpDisk, createErrorFailureReason, errorMsg)
 		return nil, errorMsg
 	}
 
@@ -3347,7 +4058,9 @@ func getBootstrapDisk(rctx *nctx.MachineContext, effectiveProject *nctx.ProjectI
 	if err != nil {
 		errorMsg := fmt.Errorf("failed to get bootstrap disk image %q: %w", bootstrapImageRef, err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpImage, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpImage, errorMsg, false)
 		}
 		return nil, errorMsg
 	}
@@ -3356,13 +4069,15 @@ func getBootstrapDisk(rctx *nctx.MachineContext, effectiveProject *nctx.ProjectI
 	// failure separately.
 	markedForDeletion, err := services.ImageMarkedForDeletion(rctx.Context, rctx.ConvergedClient, bootstrapImage)
 	if err != nil {
+		noteImageLookup(rctx, err)
 		return nil, err
 	}
 	if markedForDeletion {
 		err := fmt.Errorf("bootstrap disk image %s is being deleted", *bootstrapImage.ExtId)
-		rctx.SetFailureStatus(createErrorFailureReason, err)
+		setInfraFailure(rctx, capxmetrics.OpImage, createErrorFailureReason, err)
 		return nil, err
 	}
+	recordCreateStepSuccess(rctx, capxmetrics.OpImage)
 
 	cdRom := vmmconfig.NewCdRom()
 	cdRom.DiskAddress = vmmconfig.NewCdRomAddress()
@@ -3378,7 +4093,9 @@ func getDataDisks(rctx *nctx.MachineContext, peUUID string, effectiveProject *nc
 	if err != nil {
 		errorMsg := fmt.Errorf("error occurred while creating data disk spec: %w", err)
 		if !isRetryableAPIError(err) {
-			rctx.SetFailureStatus(createErrorFailureReason, errorMsg)
+			setInfraFailure(rctx, capxmetrics.OpDisk, createErrorFailureReason, errorMsg)
+		} else {
+			noteInfraAttempt(rctx, capxmetrics.OpDisk, errorMsg, false)
 		}
 		return nil, nil, errorMsg
 	}
@@ -3518,11 +4235,11 @@ func (r *NutanixMachineReconciler) assignAddressesToMachine(rctx *nctx.MachineCo
 	vmName := ptr.Deref(vm.Name, machineName)
 
 	if len(addresses) == 0 {
-		return fmt.Errorf("unable to determine network interfaces from VM: %s. Retrying", vmName)
+		return fmt.Errorf("unable to determine network interfaces from VM: %s. Retrying: %w", vmName, errAddressesPending)
 	}
 
 	if vm.Name == nil {
-		return fmt.Errorf("unable to determine hostname from VM %s: nil Name. Retrying", machineName)
+		return fmt.Errorf("unable to determine hostname from VM %s: nil Name. Retrying: %w", machineName, errAddressesPending)
 	}
 
 	addresses = append(addresses, capiv1beta1.MachineAddress{

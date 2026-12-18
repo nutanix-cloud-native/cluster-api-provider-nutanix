@@ -18,6 +18,11 @@ package services
 
 import "errors"
 
+// ErrNoAvailableGPUs is returned when matching GPUs exist on the Prism Element
+// but none are currently unused. Callers should requeue without setting
+// status.failureReason so CAPX retries when a GPU is released.
+var ErrNoAvailableGPUs = errors.New("no available GPUs")
+
 // terminalError represents a deterministic, non-retryable error caused by
 // invalid user configuration (e.g. referenced resource does not exist).
 // It is distinct from converged.APIError which represents HTTP-level failures.
@@ -36,4 +41,9 @@ func NewTerminalError(message string) error {
 func IsTerminalError(err error) bool {
 	var te *terminalError
 	return errors.As(err, &te)
+}
+
+// IsNoAvailableGPUs reports whether err is (or wraps) ErrNoAvailableGPUs.
+func IsNoAvailableGPUs(err error) bool {
+	return errors.Is(err, ErrNoAvailableGPUs)
 }

@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,6 +30,7 @@ import (
 	prismModels "github.com/nutanix/ntnx-api-golang-clients/prism-go-client/v4/models/prism/v4/config"
 	vmmconfig "github.com/nutanix/ntnx-api-golang-clients/vmm-go-client/v4/models/vmm/v4/ahv/config"
 	volumesconfig "github.com/nutanix/ntnx-api-golang-clients/volumes-go-client/v4/models/volumes/v4/config"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	v1 "k8s.io/client-go/informers/core/v1"
@@ -68,6 +68,28 @@ const (
 	// config all look the same, and capacity errors can become retryable.
 	maxFailedVMCreateAttempts = 4
 
+	// failedProtectionPolicyCreateRetryAfter is how long CAPX waits before minting a
+	// new protection-policy creation request-id after a Prism Create task fails with
+	// no adopted policy. Reusing the failed request-id forever replays the same
+	// FAILED task.
+	failedProtectionPolicyCreateRetryAfter = 30 * time.Minute
+
+	// maxFailedProtectionPolicyCreateAttempts is how many confirmed Prism protection
+	// policy Create task failures CAPX tolerates before stopping retries. Attempts
+	// 1..max-1 wait failedProtectionPolicyCreateRetryAfter and retry with a fresh
+	// request-id. The next confirmed failure is terminal for this vHADomain.
+	maxFailedProtectionPolicyCreateAttempts = 4
+
+	// gpuWaitRetryAfter is how long CAPX waits between "matching GPUs are all in
+	// use" observations before listing PE GPUs again. Durable annotation backoff
+	// avoids hammering ListClusterPhysicalGPUs/ListClusterVirtualGPUs on every
+	// reconcile while still failing closed after maxGPUWaitAttempts.
+	gpuWaitRetryAfter = 5 * time.Minute
+
+	// maxGPUWaitAttempts is how many times CAPX tolerates "no available GPUs"
+	// before setting failureReason. Attempts 1..max-1 wait gpuWaitRetryAfter.
+	maxGPUWaitAttempts = 4
+
 	ImageStateDeletePending    = "DELETE_PENDING"
 	ImageStateDeleteInProgress = "DELETE_IN_PROGRESS"
 
@@ -89,6 +111,25 @@ const (
 	// while metadata (including annotations) passes through unchanged.
 	VMCreationRequestIDAnnotation = "capx.nutanix.com/vm-creation-request-id"
 
+	// ProtectionPolicyCreationRequestIDAnnotation holds the idempotency key (Ntnx-Request-Id)
+	// used for the Protection Policy Create call on a NutanixVirtualHADomain. It is minted
+	// once and persisted before the first Create attempt, then reused by every later reconcile
+	// so a retried Create returns the original result instead of creating a second policy.
+	// It lives in an annotation, not status, for the same clusterctl-move reason as
+	// VMCreationRequestIDAnnotation.
+	ProtectionPolicyCreationRequestIDAnnotation = "capx.nutanix.com/protection-policy-creation-request-id"
+
+	// ProtectionPolicyCreateRetryAfterAnnotation is an RFC3339 timestamp. While it is in the
+	// future, CAPX must not mint a new protection-policy create request-id or call Prism
+	// Create. Durable across reconcile re-entry and controller restarts; RequeueAfter alone
+	// is not.
+	ProtectionPolicyCreateRetryAfterAnnotation = "capx.nutanix.com/protection-policy-create-retry-after"
+
+	// ProtectionPolicyCreateFailureCountAnnotation counts confirmed Prism protection-policy
+	// Create task failures that did not adopt a policy. It survives the retry-after window
+	// so a later failure can become terminal. Cleared once a policy is adopted or created.
+	ProtectionPolicyCreateFailureCountAnnotation = "capx.nutanix.com/protection-policy-create-failure-count"
+
 	// VMCreateRetryAfterAnnotation is an RFC3339 timestamp. While it is in the future, CAPX
 	// must not mint a new create request-id or call Prism CreateVm. The annotation is durable
 	// across reconcile re-entry and controller restarts; RequeueAfter alone is not.
@@ -103,6 +144,21 @@ const (
 	// VM spec and calling Create again. It lives in an annotation, not status, for the same
 	// clusterctl-move reason as VMCreationRequestIDAnnotation.
 	VMCreationTaskIDAnnotation = "capx.nutanix.com/vm-creation-task-id"
+	// VMDeletionTaskIDAnnotation holds the Prism task UUID returned by the VM Delete call.
+	// While that task is still running, reconcile polls this task instead of calling Delete
+	// again. It lives in an annotation, not status, for the same clusterctl-move reason as
+	// VMCreationTaskIDAnnotation.
+	VMDeletionTaskIDAnnotation = "capx.nutanix.com/vm-deletion-task-id"
+
+	// GPUWaitRetryAfterAnnotation is an RFC3339 timestamp. While it is in the future,
+	// CAPX must not re-list PE GPUs for this Machine. Durable across reconcile re-entry
+	// and controller restarts; RequeueAfter alone is not.
+	GPUWaitRetryAfterAnnotation = "capx.nutanix.com/gpu-wait-retry-after"
+
+	// GPUWaitFailureCountAnnotation counts "matching GPUs all in use" observations.
+	// It survives the retry-after window so a later shortage can become terminal.
+	// Cleared once GetGPUList succeeds or the Machine fails closed.
+	GPUWaitFailureCountAnnotation = "capx.nutanix.com/gpu-wait-failure-count"
 
 	metroFailureDomainPrefix         = "NutanixMetro/"
 	metroSiteFailureDomainPrefix     = "NutanixMetroSite/"
@@ -194,6 +250,33 @@ func requeueAfterFromError(err error) (time.Duration, bool) {
 	return 0, false
 }
 
+// terminalReconcileError marks a non-retryable reconcile failure. Callers map it to a
+// periodic resync requeue (for example vhaResyncInterval) instead of returning a
+// controller-runtime error that would trigger exponential backoff forever, while
+// still letting reconcileNormal fail and mark Status.Ready = false.
+type terminalReconcileError struct {
+	err error
+}
+
+func (e *terminalReconcileError) Error() string {
+	if e == nil || e.err == nil {
+		return "terminal reconcile error"
+	}
+	return e.err.Error()
+}
+
+func (e *terminalReconcileError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func isTerminalReconcileError(err error) bool {
+	var terminal *terminalReconcileError
+	return errors.As(err, &terminal)
+}
+
 // isPrismTaskFailed reports whether err is a confirmed Prism async task failure.
 // Operation.Wait returns "task <uuid> failed: ..."; Results returns ErrTaskFailed.
 func isPrismTaskFailed(err error) bool {
@@ -215,14 +298,12 @@ func isPrismTaskFailed(err error) bool {
 // nowFunc is overridable in unit tests for backoff timing.
 var nowFunc = time.Now
 
-// remainingVMCreateBackoff returns how long CAPX must wait before another CreateVm
-// attempt. ok is false when there is no backoff, the annotation is expired, or it is
-// unparseable (fail open so a bad value cannot block forever).
-func remainingVMCreateBackoff(nm *infrav1.NutanixMachine, now time.Time) (time.Duration, bool) {
-	if nm == nil || nm.Annotations == nil {
-		return 0, false
-	}
-	raw := nm.Annotations[VMCreateRetryAfterAnnotation]
+// remainingAnnotationBackoff returns how long CAPX must wait until the RFC3339
+// timestamp stored in annotations[key]. ok is false when there is no backoff, the
+// annotation is expired, or it is unparseable (fail open so a bad value cannot
+// block forever).
+func remainingAnnotationBackoff(annotations map[string]string, key string, now time.Time) (time.Duration, bool) {
+	raw := annotations[key]
 	if raw == "" {
 		return 0, false
 	}
@@ -237,14 +318,11 @@ func remainingVMCreateBackoff(nm *infrav1.NutanixMachine, now time.Time) (time.D
 	return remaining, true
 }
 
-// vmCreateFailureCount returns the persisted count of confirmed CreateVm task
-// failures. Missing or unparseable values count as zero so a bad annotation
-// cannot force an immediate terminal failure.
-func vmCreateFailureCount(nm *infrav1.NutanixMachine) int {
-	if nm == nil || nm.Annotations == nil {
-		return 0
-	}
-	raw := nm.Annotations[VMCreateFailureCountAnnotation]
+// annotationFailureCount returns the non-negative integer stored in
+// annotations[key]. Missing or unparseable values count as zero so a bad
+// annotation cannot force an immediate terminal failure.
+func annotationFailureCount(annotations map[string]string, key string) int {
+	raw := annotations[key]
 	if raw == "" {
 		return 0
 	}
@@ -253,6 +331,42 @@ func vmCreateFailureCount(nm *infrav1.NutanixMachine) int {
 		return 0
 	}
 	return n
+}
+
+// remainingVMCreateBackoff returns how long CAPX must wait before another CreateVm
+// attempt.
+func remainingVMCreateBackoff(nm *infrav1.NutanixMachine, now time.Time) (time.Duration, bool) {
+	if nm == nil {
+		return 0, false
+	}
+	return remainingAnnotationBackoff(nm.Annotations, VMCreateRetryAfterAnnotation, now)
+}
+
+// vmCreateFailureCount returns the persisted count of confirmed CreateVm task
+// failures.
+func vmCreateFailureCount(nm *infrav1.NutanixMachine) int {
+	if nm == nil {
+		return 0
+	}
+	return annotationFailureCount(nm.Annotations, VMCreateFailureCountAnnotation)
+}
+
+// remainingGPUWaitBackoff returns how long CAPX must wait before listing PE GPUs
+// again after a "no available GPUs" observation.
+func remainingGPUWaitBackoff(nm *infrav1.NutanixMachine, now time.Time) (time.Duration, bool) {
+	if nm == nil {
+		return 0, false
+	}
+	return remainingAnnotationBackoff(nm.Annotations, GPUWaitRetryAfterAnnotation, now)
+}
+
+// gpuWaitFailureCount returns the persisted count of "no available GPUs"
+// observations.
+func gpuWaitFailureCount(nm *infrav1.NutanixMachine) int {
+	if nm == nil {
+		return 0
+	}
+	return annotationFailureCount(nm.Annotations, GPUWaitFailureCountAnnotation)
 }
 
 // DeleteVM deletes a VM and is invoked by the NutanixMachineReconciler
@@ -971,23 +1085,9 @@ func getOrCreateCategoryForProject(
 			ProjectExtId: category.ProjectExtId,
 		})
 		if err != nil {
-			// Prism returns this when the key-value was created between List and Create.
-			// The response has no category body; the existing extId is only in the message:
-			// "400 InvalidArgument: Operation failed as a category with the provided key and value already exists with extId: <extId>"
-			extID, alreadyExists, parseErr := existingCategoryExtID(err)
-			if parseErr != nil {
-				return nil, parseErr
-			}
-			if alreadyExists {
-				log.V(1).Info(fmt.Sprintf("Category with key %s and value %s already exists.", categoryIdentifier.Key, categoryIdentifier.Value))
-				if prismCategory != nil && prismCategory.ExtId != nil {
-					return prismCategory, nil
-				}
-				if extID == "" {
-					return nil, fmt.Errorf("category with key %s and value %s already exists, but the error did not include an extId: %w", categoryIdentifier.Key, categoryIdentifier.Value, err)
-				}
-				category.ExtId = ptr.To(extID)
-				return category, nil
+			if services.IsAcceptedError(err) {
+				// The key-value was created between List and Create.
+				return adoptExistingCategory(ctx, client, categoryIdentifier, projectExtID, err)
 			}
 			errorMsg := fmt.Errorf("failed to create category with key %s and value %s. error: %w", categoryIdentifier.Key, categoryIdentifier.Value, err)
 			log.Error(errorMsg, "failed to create category")
@@ -997,25 +1097,30 @@ func getOrCreateCategoryForProject(
 	return prismCategory, nil
 }
 
-const categoryAlreadyExistsMessage = "category with the provided key and value already exists"
-
-const categoryAlreadyExistsExtIDPattern = `already exists with extId:\s*(\S+)`
-
-// existingCategoryExtID reports whether err is Prism's "category already exists"
-// response and, when present, the extId embedded in that message.
-func existingCategoryExtID(err error) (string, bool, error) {
-	if err == nil || !strings.Contains(err.Error(), categoryAlreadyExistsMessage) {
-		return "", false, nil
+// adoptExistingCategory confirms an Accepted category Create (the key-value already
+// exists) by re-reading it, the same policy as an Accepted VM create: adopt what Prism
+// returns, otherwise fail terminally. The extId comes from the re-read Category, never
+// from the error text.
+func adoptExistingCategory(
+	ctx context.Context,
+	client *v4Converged.Client,
+	categoryIdentifier *infrav1.NutanixCategoryIdentifier,
+	projectExtID *string,
+	createErr error,
+) (*prismModels.Category, error) {
+	log := ctrl.LoggerFrom(ctx)
+	categories, err := getCategories(ctx, client, categoryIdentifier.Key, categoryIdentifier.Value)
+	if err != nil {
+		return nil, fmt.Errorf("category with key %s and value %s already exists, but re-reading it failed: %w", categoryIdentifier.Key, categoryIdentifier.Value, err)
 	}
-	re, compileErr := regexp.Compile(categoryAlreadyExistsExtIDPattern)
-	if compileErr != nil {
-		return "", false, fmt.Errorf("failed to compile category already-exists regex: %w", compileErr)
+	existing := getCategoryForProject(categories, projectExtID)
+	if existing == nil || existing.ExtId == nil {
+		return nil, services.NewTerminalError(fmt.Sprintf(
+			"category with key %s and value %s already exists, but no category usable for this project was found: %v",
+			categoryIdentifier.Key, categoryIdentifier.Value, createErr))
 	}
-	matches := re.FindStringSubmatch(err.Error())
-	if len(matches) < 2 {
-		return "", true, nil
-	}
-	return strings.TrimRight(matches[1], ".,;"), true, nil
+	log.V(1).Info(fmt.Sprintf("Category with key %s and value %s already exists; using extId %s.", categoryIdentifier.Key, categoryIdentifier.Value, *existing.ExtId))
+	return existing, nil
 }
 
 func isCategoryUsableForProject(category *prismModels.Category, projectExtID string) bool {
@@ -1313,11 +1418,21 @@ func isNutanixMetroSiteFailureDomain(fdName string) bool {
 	return strings.HasPrefix(fdName, metroSiteFailureDomainPrefix)
 }
 
+// referentFetchError keeps a transient apiserver error retryable. A missing
+// object is a bad reference: a plain wrap is ClassUnknown, and isRetryableAPIError
+// would then requeue forever without FailureReason.
+func referentFetchError(message string, err error) error {
+	if apierrors.IsNotFound(err) {
+		return services.NewTerminalError(fmt.Sprintf("%s: %s", message, err.Error()))
+	}
+	return fmt.Errorf("%s: %w", message, err)
+}
+
 func getNutanixFailureDomainObject(ctx context.Context, ctlclient client.Client, objectName, namespace string) (*infrav1.NutanixFailureDomain, error) {
 	fdObj := &infrav1.NutanixFailureDomain{}
 	objKey := client.ObjectKey{Name: objectName, Namespace: namespace}
 	if err := ctlclient.Get(ctx, objKey, fdObj); err != nil {
-		return nil, fmt.Errorf("failed to fetch NutanixFailureDomain object by name %q: %w", objectName, err)
+		return nil, referentFetchError(fmt.Sprintf("failed to fetch NutanixFailureDomain object by name %q", objectName), err)
 	}
 	return fdObj, nil
 }
@@ -1326,7 +1441,7 @@ func getNutanixMetroObject(ctx context.Context, ctlclient client.Client, objectN
 	metroObj := &infrav1.NutanixMetro{}
 	objKey := client.ObjectKey{Name: objectName, Namespace: namespace}
 	if err := ctlclient.Get(ctx, objKey, metroObj); err != nil {
-		return nil, fmt.Errorf("failed to fetch NutanixMetro object by name %q: %w", objectName, err)
+		return nil, referentFetchError(fmt.Sprintf("failed to fetch NutanixMetro object by name %q", objectName), err)
 	}
 	return metroObj, nil
 }
@@ -1335,7 +1450,7 @@ func getNutanixMetroSiteObject(ctx context.Context, ctlclient client.Client, obj
 	metroSiteObj := &infrav1.NutanixMetroSite{}
 	objKey := client.ObjectKey{Name: objectName, Namespace: namespace}
 	if err := ctlclient.Get(ctx, objKey, metroSiteObj); err != nil {
-		return nil, fmt.Errorf("failed to fetch NutanixMetroSite object by name %q: %w", objectName, err)
+		return nil, referentFetchError(fmt.Sprintf("failed to fetch NutanixMetroSite object by name %q", objectName), err)
 	}
 	return metroSiteObj, nil
 }
@@ -1345,6 +1460,175 @@ func getNutanixMetroSiteObject(ctx context.Context, ctlclient client.Client, obj
 // on a single object.
 func vHADomainName(clusterName, metroName string) string {
 	return fmt.Sprintf("%s-%s", clusterName, metroName)
+}
+
+// getOrMintProtectionPolicyCreationRequestID returns the idempotency key to use for the
+// Protection Policy Create call. If the NutanixVirtualHADomain doesn't already have one
+// recorded, a new UUID is minted and durably persisted as an annotation before this
+// returns, so every later reconcile reuses the exact same key. Reusing it turns a
+// retried Create into a no-op that returns the original result instead of creating a
+// second protection policy.
+//
+// It is stored as an annotation rather than in status because clusterctl move drops
+// status on Create for objects with the status subresource enabled, while metadata
+// (including annotations) passes through unchanged.
+func getOrMintProtectionPolicyCreationRequestID(
+	ctlclient client.Client,
+	rctx *nctx.VHADomainContext,
+) (string, error) {
+	if requestID := rctx.VHADomain.Annotations[ProtectionPolicyCreationRequestIDAnnotation]; requestID != "" {
+		return requestID, nil
+	}
+
+	// Patch a copy, not rctx.VHADomain. The client overwrites the object it is given with
+	// the API server's response, which would discard every change made in memory earlier
+	// in this reconcile that is not persisted yet (finalizer, generated Spec fields).
+	// Those stay on rctx.VHADomain and are persisted by the deferred patch in Reconcile.
+	requestID := uuid.NewString()
+	patched := rctx.VHADomain.DeepCopy()
+	if patched.Annotations == nil {
+		patched.Annotations = map[string]string{}
+	}
+	patched.Annotations[ProtectionPolicyCreationRequestIDAnnotation] = requestID
+
+	if err := ctlclient.Patch(rctx.Context, patched, client.MergeFrom(rctx.VHADomain)); err != nil {
+		return "", fmt.Errorf("failed to persist protection policy creation request id: %w", err)
+	}
+
+	if rctx.VHADomain.Annotations == nil {
+		rctx.VHADomain.Annotations = map[string]string{}
+	}
+	rctx.VHADomain.Annotations[ProtectionPolicyCreationRequestIDAnnotation] = requestID
+
+	return requestID, nil
+}
+
+// protectionPolicyCreateAnnotations are the per-create bookkeeping annotations
+// dropped once a protection policy has been adopted or created.
+var protectionPolicyCreateAnnotations = []string{
+	ProtectionPolicyCreationRequestIDAnnotation,
+	ProtectionPolicyCreateRetryAfterAnnotation,
+	ProtectionPolicyCreateFailureCountAnnotation,
+}
+
+func hasProtectionPolicyCreateAnnotations(vha *infrav1.NutanixVirtualHADomain) bool {
+	for _, key := range protectionPolicyCreateAnnotations {
+		if vha.Annotations[key] != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func deleteProtectionPolicyCreateAnnotations(vha *infrav1.NutanixVirtualHADomain) {
+	for _, key := range protectionPolicyCreateAnnotations {
+		delete(vha.Annotations, key)
+	}
+}
+
+// clearProtectionPolicyCreateAnnotations removes the create request-id, backoff and
+// failure-count annotations in one patch.
+func clearProtectionPolicyCreateAnnotations(
+	ctlclient client.Client,
+	rctx *nctx.VHADomainContext,
+) error {
+	if !hasProtectionPolicyCreateAnnotations(rctx.VHADomain) {
+		return nil
+	}
+
+	patched := rctx.VHADomain.DeepCopy()
+	deleteProtectionPolicyCreateAnnotations(patched)
+	if err := ctlclient.Patch(rctx.Context, patched, client.MergeFrom(rctx.VHADomain)); err != nil {
+		return fmt.Errorf("failed to clear protection policy create annotations: %w", err)
+	}
+	deleteProtectionPolicyCreateAnnotations(rctx.VHADomain)
+	return nil
+}
+
+// persistFailedProtectionPolicyCreateBackoff records a confirmed create failure and
+// clears the create request-id in one patch. A non-nil retryAt arms the durable
+// backoff; a nil retryAt means retries are exhausted.
+func persistFailedProtectionPolicyCreateBackoff(
+	ctlclient client.Client,
+	rctx *nctx.VHADomainContext,
+	retryAt *time.Time,
+	failureCount int,
+) error {
+	patched := rctx.VHADomain.DeepCopy()
+	if patched.Annotations == nil {
+		patched.Annotations = map[string]string{}
+	}
+	delete(patched.Annotations, ProtectionPolicyCreationRequestIDAnnotation)
+	patched.Annotations[ProtectionPolicyCreateFailureCountAnnotation] = strconv.Itoa(failureCount)
+	if retryAt != nil {
+		patched.Annotations[ProtectionPolicyCreateRetryAfterAnnotation] = retryAt.UTC().Format(time.RFC3339)
+	} else {
+		delete(patched.Annotations, ProtectionPolicyCreateRetryAfterAnnotation)
+	}
+
+	if err := ctlclient.Patch(rctx.Context, patched, client.MergeFrom(rctx.VHADomain)); err != nil {
+		return err
+	}
+
+	if rctx.VHADomain.Annotations == nil {
+		rctx.VHADomain.Annotations = map[string]string{}
+	}
+	delete(rctx.VHADomain.Annotations, ProtectionPolicyCreationRequestIDAnnotation)
+	rctx.VHADomain.Annotations[ProtectionPolicyCreateFailureCountAnnotation] = strconv.Itoa(failureCount)
+	if retryAt != nil {
+		rctx.VHADomain.Annotations[ProtectionPolicyCreateRetryAfterAnnotation] = retryAt.UTC().Format(time.RFC3339)
+	} else {
+		delete(rctx.VHADomain.Annotations, ProtectionPolicyCreateRetryAfterAnnotation)
+	}
+	return nil
+}
+
+// errIfProtectionPolicyCreateBackoffActive returns a delayed reconcile error when a
+// previous Prism create failure is still within its backoff window. Callers must check
+// this before minting a request-id or calling Create.
+func errIfProtectionPolicyCreateBackoffActive(rctx *nctx.VHADomainContext) error {
+	remaining, ok := remainingAnnotationBackoff(rctx.VHADomain.Annotations, ProtectionPolicyCreateRetryAfterAnnotation, nowFunc())
+	if !ok {
+		return nil
+	}
+	log := ctrl.LoggerFrom(rctx.Context)
+	log.Info("Protection policy create backoff in effect; skipping Prism create",
+		"remaining", remaining.String(),
+		"retryAt", rctx.VHADomain.Annotations[ProtectionPolicyCreateRetryAfterAnnotation])
+	return &delayedReconcileError{
+		after: remaining,
+		err:   fmt.Errorf("waiting %s before retrying protection policy create after previous Prism failure", remaining.Round(time.Second)),
+	}
+}
+
+// adoptProtectionPolicyIdentity records the policy UUID in Spec and clears the create
+// annotations in a single patch, so a later reconcile Gets by UUID instead of racing
+// Prism's name-search index and does not replay Create.
+//
+// The in-memory object is updated even when the patch fails: Reconcile preserves a
+// UUID Spec.ProtectionPolicy across its Spec restore, so the deferred end-of-reconcile
+// patch retries persisting both the UUID and the annotation cleanup.
+func adoptProtectionPolicyIdentity(
+	ctlclient client.Client,
+	rctx *nctx.VHADomainContext,
+	ppUUID string,
+) (*infrav1.NutanixResourceIdentifier, error) {
+	identifier := &infrav1.NutanixResourceIdentifier{
+		Type: infrav1.NutanixIdentifierUUID,
+		UUID: ptr.To(ppUUID),
+	}
+
+	patched := rctx.VHADomain.DeepCopy()
+	patched.Spec.ProtectionPolicy = identifier
+	deleteProtectionPolicyCreateAnnotations(patched)
+	err := ctlclient.Patch(rctx.Context, patched, client.MergeFrom(rctx.VHADomain))
+
+	rctx.VHADomain.Spec.ProtectionPolicy = identifier
+	deleteProtectionPolicyCreateAnnotations(rctx.VHADomain)
+	if err != nil {
+		return identifier, fmt.Errorf("failed to persist protection policy identity: %w", err)
+	}
+	return identifier, nil
 }
 
 func getNutanixVHADomainObject(ctx context.Context, ctlclient client.Client, objectName, namespace string) (*infrav1.NutanixVirtualHADomain, error) {
@@ -1386,6 +1670,11 @@ func getOwnedVHADomains(ctx context.Context, ctlclient client.Client, ncl *infra
 	return vHADomains, nil
 }
 
+// errVHADomainNotReady is the wait until a metro NutanixVirtualHADomain is Ready.
+// The first control-plane machine requeues here for the whole vHA bring-up.
+// That wait is not a category API failure. Other errors from getVHADomainCategory are.
+var errVHADomainNotReady = errors.New("vHADomain is not ready")
+
 // getVHADomainCategory returns the NutanixVirtualHADomain category that should be applied to a
 // Metro/MetroSite machine's VM so that it is placed on the preferred failure domain's Prism Element.
 func getVHADomainCategory(mctx *nctx.MachineContext, ctlclient client.Client) (*infrav1.NutanixCategoryIdentifier, error) {
@@ -1425,7 +1714,7 @@ func getVHADomainCategory(mctx *nctx.MachineContext, ctlclient client.Client) (*
 			continue
 		}
 		if !vhaDomain.Status.Ready {
-			return nil, fmt.Errorf("the vHADomain %s is not ready", vhaDomain.Name)
+			return nil, fmt.Errorf("the vHADomain %s is not ready: %w", vhaDomain.Name, errVHADomainNotReady)
 		}
 
 		// Find the category-recovery-plan mapping for the preferred failure domain. Only the
@@ -1523,6 +1812,15 @@ func countVMVHADomainCategories(mctx *nctx.MachineContext, ctlclient client.Clie
 	}
 
 	return count, nil
+}
+
+// capiClusterNameForNutanixCluster returns the owning CAPI Cluster name from the NutanixCluster's
+// cluster-name label, falling back to the NutanixCluster name when the label is not set.
+func capiClusterNameForNutanixCluster(nc *infrav1.NutanixCluster) string {
+	if name := nc.Labels[capiv1beta2.ClusterNameLabel]; name != "" {
+		return name
+	}
+	return nc.Name
 }
 
 func getPrismCentralClientForCluster(ctx context.Context, cluster *infrav1.NutanixCluster, secretInformer v1.SecretInformer, mapInformer v1.ConfigMapInformer) (*prismclientv3.Client, error) {
