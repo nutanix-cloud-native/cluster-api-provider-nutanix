@@ -115,6 +115,8 @@ func TestIsCapacityShortage(t *testing.T) {
 			Parent:   []converged.PrismMessage{{Code: "VMM-10011"}},
 			Children: []converged.PrismMessage{{Code: "VMM-34418"}},
 		}, want: true},
+		{name: "another terminal code wins", err: task("VMM-34418", "VMM-30102"), want: false},
+		{name: "VMM-34418 with VMM-10000", err: task("VMM-10000", "VMM-34418"), want: true},
 		{name: "retriable non-capacity", err: task("VMM-10011"), want: false},
 		{name: "ENTITY_MISMATCH not capacity", err: task("VMM-30710"), want: false},
 		{name: "terminal invalid argument", err: task("VMM-30102"), want: false},
@@ -123,6 +125,16 @@ func TestIsCapacityShortage(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, IsCapacityShortage(tt.err))
+		})
+	}
+}
+
+func TestCapacityShortageCodesAreRetriable(t *testing.T) {
+	for code := range capacityShortageCodes {
+		t.Run(code, func(t *testing.T) {
+			class, ok := lookupCode(code)
+			require.True(t, ok, "capacity code must be in the VMM code table")
+			assert.Equal(t, ClassRetriable, class)
 		})
 	}
 }

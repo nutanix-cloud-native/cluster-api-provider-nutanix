@@ -1001,7 +1001,7 @@ func (r *NutanixMachineReconciler) reconcileNormal(rctx *nctx.MachineContext) (r
 		vm, err = r.powerOnVM(rctx, *vm.ExtId, rctx.Machine.Name, effectiveProject)
 		if err != nil {
 			if requeueAfter, ok := requeueAfterFromError(err); ok {
-				log.Info(fmt.Sprintf("Waiting for a free GPU to power on VM %s: %v", rctx.Machine.Name, err))
+				log.Info(fmt.Sprintf("Power-on deferred for VM %s: %v", rctx.Machine.Name, err))
 				return reconcile.Result{RequeueAfter: requeueAfter}, nil
 			}
 			log.Error(err, fmt.Sprintf("Failed to power on VM %s.", rctx.Machine.Name))
@@ -3835,16 +3835,16 @@ func (r *NutanixMachineReconciler) powerOnFailure(rctx *nctx.MachineContext, err
 		return errMsg
 	}
 	if services.IsCapacityShortage(err) {
-		return r.recoverStickyFailedPowerOn(rctx, errMsg)
+		return r.recoverPowerOnCapacityShortage(rctx, errMsg)
 	}
 	noteInfraAttempt(rctx, capxmetrics.OpPowerOn, errMsg, false)
 	return errMsg
 }
 
-// recoverStickyFailedPowerOn arms a durable power-on backoff after a confirmed
+// recoverPowerOnCapacityShortage arms a durable power-on backoff after a confirmed
 // Prism capacity/scheduling shortage. The fourth observation sets PowerOnError
 // and does not schedule another wait. Separate from the GPU wait and create budgets.
-func (r *NutanixMachineReconciler) recoverStickyFailedPowerOn(rctx *nctx.MachineContext, powerOnErr error) error {
+func (r *NutanixMachineReconciler) recoverPowerOnCapacityShortage(rctx *nctx.MachineContext, powerOnErr error) error {
 	log := ctrl.LoggerFrom(rctx.Context)
 	failureCount := powerOnCapacityFailureCount(rctx.NutanixMachine) + 1
 
@@ -3853,6 +3853,7 @@ func (r *NutanixMachineReconciler) recoverStickyFailedPowerOn(rctx *nctx.Machine
 			return fmt.Errorf("failed to persist power-on capacity failure count: %w (power-on error: %v)", persistErr, powerOnErr)
 		}
 		terminalErr := fmt.Errorf("prism VM power on failed due to capacity shortage %d times; not retrying: %w", failureCount, powerOnErr)
+		setPowerOnCapacityShortageCondition(rctx, failureCount, 0, powerOnErr)
 		setInfraFailure(rctx, capxmetrics.OpPowerOn, powerOnErrorFailureReason, terminalErr)
 		log.Info("Power-on capacity retries exhausted; set failureReason",
 			"attempts", failureCount,
@@ -3864,13 +3865,33 @@ func (r *NutanixMachineReconciler) recoverStickyFailedPowerOn(rctx *nctx.Machine
 	if persistErr := r.persistPowerOnCapacityBackoff(rctx, &retryAt, failureCount); persistErr != nil {
 		return fmt.Errorf("failed to persist power-on capacity backoff: %w (power-on error: %v)", persistErr, powerOnErr)
 	}
+	setPowerOnCapacityShortageCondition(rctx, failureCount, powerOnCapacityRetryAfter, powerOnErr)
 	log.Info("Armed power-on capacity backoff after Prism shortage; will retry",
 		"attempt", failureCount,
 		"maxAttempts", maxPowerOnCapacityAttempts,
 		"retryAfter", powerOnCapacityRetryAfter.String(),
 		"retryAt", retryAt.UTC().Format(time.RFC3339))
 	noteInfraAttempt(rctx, capxmetrics.OpPowerOn, powerOnErr, false)
-	return &delayedReconcileError{after: powerOnCapacityRetryAfter, err: powerOnErr}
+	return &delayedReconcileError{
+		after: powerOnCapacityRetryAfter,
+		err:   fmt.Errorf("prism capacity shortage (attempt %d/%d); retrying power on after %s: %w", failureCount, maxPowerOnCapacityAttempts, powerOnCapacityRetryAfter, powerOnErr),
+	}
+}
+
+func setPowerOnCapacityShortageCondition(rctx *nctx.MachineContext, attempt int, retryAfter time.Duration, powerOnErr error) {
+	var msg string
+	if attempt >= maxPowerOnCapacityAttempts {
+		msg = fmt.Sprintf("VM power on failed due to Prism capacity shortage after %d attempts; not retrying: %v", attempt, powerOnErr)
+	} else {
+		msg = fmt.Sprintf("VM power on failed due to Prism capacity shortage (attempt %d/%d); will retry after %s: %v", attempt, maxPowerOnCapacityAttempts, retryAfter, powerOnErr)
+	}
+	v1beta1conditions.MarkFalse(rctx.NutanixMachine, infrav1.VMProvisionedCondition, infrav1.PowerOnCapacityShortage, capiv1beta1.ConditionSeverityWarning, "%s", msg)
+	v1beta2conditions.Set(rctx.NutanixMachine, metav1.Condition{
+		Type:    string(infrav1.VMProvisionedCondition),
+		Status:  metav1.ConditionFalse,
+		Reason:  infrav1.PowerOnCapacityShortage,
+		Message: msg,
+	})
 }
 
 // persistPowerOnCapacityBackoff records a power-on capacity/scheduling shortage.
