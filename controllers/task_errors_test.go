@@ -121,7 +121,7 @@ func Test_isRetryableAPIError(t *testing.T) {
 					Messages: []converged.PrismMessage{{Code: "VMM-10011"}},
 				},
 				Parent:   []converged.PrismMessage{{Code: "VMM-10011"}},
-				Children: []converged.PrismMessage{{Code: "VMM-34418"}},
+				Children: []converged.PrismMessage{{Code: "VMM-30102"}},
 			},
 			expected: false,
 		},
@@ -361,7 +361,7 @@ func TestEnrichTaskErrorWithFailedSubtasks(t *testing.T) {
 				ErrorMessages:        []prismErrors.AppMessage{{Code: ptr.To("VMM-10011"), Message: ptr.To(fmt.Sprintf("reason-%d", i))}},
 			}
 		}
-		children[maxSubtaskMessages].ErrorMessages = []prismErrors.AppMessage{{Code: ptr.To("VMM-34418"), Message: ptr.To("no schedulable host")}}
+		children[maxSubtaskMessages].ErrorMessages = []prismErrors.AppMessage{{Code: ptr.To("VMM-30102"), Message: ptr.To("invalid argument")}}
 		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return(children, nil)
 		mockClient.MockTasks.EXPECT().List(gomock.Any(), gomock.Any()).Return([]prismModels.Task{}, nil).AnyTimes()
 
@@ -370,7 +370,7 @@ func TestEnrichTaskErrorWithFailedSubtasks(t *testing.T) {
 		var enriched *services.EnrichedTaskError
 		require.True(t, errors.As(err, &enriched))
 		assert.Len(t, enriched.Details, maxSubtaskMessages)
-		assert.NotContains(t, err.Error(), "no schedulable host")
+		assert.NotContains(t, err.Error(), "invalid argument")
 		assert.Equal(t, services.ClassTerminal, services.ClassifyError(err))
 		assert.False(t, isRetryableAPIError(err))
 	})
@@ -443,8 +443,8 @@ func TestEnrichTaskErrorWithFailedSubtasks(t *testing.T) {
 				Status:               &failedStatus,
 				OperationDescription: ptr.To("Place VM"),
 				ErrorMessages: []prismErrors.AppMessage{{
-					Code:    ptr.To("VMM-34418"),
-					Message: ptr.To("NO_SCHEDULABLE_HOST"),
+					Code:    ptr.To("VMM-30102"),
+					Message: ptr.To("VM_INVALID_ARGUMENT"),
 				}},
 			},
 		}, nil)
@@ -455,7 +455,7 @@ func TestEnrichTaskErrorWithFailedSubtasks(t *testing.T) {
 		var enriched *services.EnrichedTaskError
 		require.True(t, errors.As(err, &enriched))
 		require.NotEmpty(t, enriched.Children)
-		assert.Equal(t, "VMM-34418", enriched.Children[0].Code)
+		assert.Equal(t, "VMM-30102", enriched.Children[0].Code)
 		assert.False(t, isRetryableAPIError(err))
 		assert.ErrorIs(t, err, retriableParent)
 	})

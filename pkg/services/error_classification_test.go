@@ -79,8 +79,8 @@ func TestIsGPUInsufficientResources(t *testing.T) {
 			Parent:   []converged.PrismMessage{{Code: "VMM-10011"}},
 			Children: []converged.PrismMessage{{Code: "VMM-31304"}},
 		}, want: true},
-		{name: "another terminal code wins", err: task("VMM-30804", "VMM-34418"), want: false},
-		{name: "another terminal code wins over VMM-31304", err: task("VMM-31304", "VMM-34418"), want: false},
+		{name: "another terminal code wins", err: task("VMM-30804", "VMM-30102"), want: false},
+		{name: "another terminal code wins over VMM-31304", err: task("VMM-31304", "VMM-30102"), want: false},
 		{name: "other RESOURCE_SHORTAGE_ERROR code", err: task("VMM-31306"), want: false},
 		{name: "no GPU code", err: task("VMM-34418"), want: false},
 		{name: "code in message text only", err: &converged.TaskFailedError{TaskUUID: "t", Messages: []converged.PrismMessage{{Message: "VMM-30804"}}}, want: false},
@@ -110,9 +110,29 @@ func TestClassifyError_ParentRetriableChildTerminalIsTerminal(t *testing.T) {
 			Messages: []converged.PrismMessage{{Code: "VMM-10011", Message: "retryable"}},
 		},
 		Parent:   []converged.PrismMessage{{Code: "VMM-10011", Message: "retryable"}},
-		Children: []converged.PrismMessage{{Code: "VMM-34418", Message: "no host"}},
+		Children: []converged.PrismMessage{{Code: "VMM-30102", Message: "invalid"}},
 	}
 	assert.Equal(t, ClassTerminal, ClassifyError(err))
+}
+
+func TestClassifyError_ResourceShortageCodesAreRetriable(t *testing.T) {
+	for _, code := range []string{
+		"VMM-30118", "VMM-30128", "VMM-30129",
+		"VMM-31304", "VMM-31306", "VMM-34400", "VMM-34401", "VMM-34402",
+		"VMM-34403", "VMM-34404", "VMM-34416", "VMM-34417",
+		"VMM-34418",
+		"VMM-30132", "VMM-34405", "VMM-34406",
+		"VMM-30804",
+		"VMM-30710", "VMM-32804", "VMM-32813", "VMM-32815",
+	} {
+		t.Run(code, func(t *testing.T) {
+			err := &converged.TaskFailedError{
+				TaskUUID: "task-1",
+				Messages: []converged.PrismMessage{{Code: code}},
+			}
+			assert.Equal(t, ClassRetriable, ClassifyError(err))
+		})
+	}
 }
 
 func TestClassifyError_EmptyParentChildTerminalIsTerminal(t *testing.T) {
@@ -169,7 +189,7 @@ func TestClassifyError_VMM10000PlusOtherTerminalIsTerminal(t *testing.T) {
 		TaskUUID: "task-1",
 		Messages: []converged.PrismMessage{
 			{Code: "VMM-10000", Message: "internal"},
-			{Code: "VMM-34418", Message: "no host"},
+			{Code: "VMM-30102", Message: "invalid"},
 		},
 	}
 	assert.Equal(t, ClassTerminal, ClassifyError(err))
