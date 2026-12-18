@@ -171,6 +171,12 @@ func TestObserveConditionAndAnnotationWithoutMachineStatus(t *testing.T) {
 	negative := countOnly.DeepCopy()
 	negative.Annotations[VMCreateFailureCountAnnotation] = "-1"
 	assert.False(t, Observe(negative, false).Record)
+
+	overflow := countOnly.DeepCopy()
+	overflow.Annotations[VMCreateFailureCountAnnotation] = "9999999999999"
+	got = Observe(overflow, false)
+	assert.False(t, got.Record)
+	assert.Zero(t, got.Status.ResourceContext.VMCreateFailureCount)
 }
 
 func TestObserveConditionReasons(t *testing.T) {

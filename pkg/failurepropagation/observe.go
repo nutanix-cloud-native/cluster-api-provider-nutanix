@@ -135,7 +135,7 @@ func failureText(nm *infrav1.NutanixMachine, conditions []FailureConditionSnapsh
 
 	if count := vmCreateFailureCount(nm); count > 0 {
 		return "CreateError",
-			"Prism VM create failed " + strconv.Itoa(count) + " time(s); failureReason was not set on the NutanixMachine yet",
+			"Prism VM create failed " + strconv.FormatInt(int64(count), 10) + " time(s); failureReason was not set on the NutanixMachine yet",
 			FailureSourceAnnotation
 	}
 	return "", "", ""
@@ -373,7 +373,7 @@ func resourceContext(nm *infrav1.NutanixMachine) MachineResourceContext {
 		VCPUSockets:          nm.Spec.VCPUSockets,
 		VCPUsPerSocket:       nm.Spec.VCPUsPerSocket,
 		VMCreateTaskID:       annotation(nm, VMCreationTaskIDAnnotation),
-		VMCreateFailureCount: int32(vmCreateFailureCount(nm)),
+		VMCreateFailureCount: vmCreateFailureCount(nm),
 	}
 	if !nm.Spec.SystemDiskSize.IsZero() {
 		ctx.SystemDiskSize = nm.Spec.SystemDiskSize.String()
@@ -479,16 +479,16 @@ func longestMessage(conditions []FailureConditionSnapshot) string {
 	return best
 }
 
-func vmCreateFailureCount(nm *infrav1.NutanixMachine) int {
+func vmCreateFailureCount(nm *infrav1.NutanixMachine) int32 {
 	raw := annotation(nm, VMCreateFailureCountAnnotation)
 	if raw == "" {
 		return 0
 	}
-	n, err := strconv.Atoi(raw)
+	n, err := strconv.ParseInt(raw, 10, 32)
 	if err != nil || n < 0 {
 		return 0
 	}
-	return n
+	return int32(n)
 }
 
 func annotation(nm *infrav1.NutanixMachine, key string) string {
