@@ -226,6 +226,23 @@ func TestAnnotationReconcileControlPlaneClusterAndMissingParent(t *testing.T) {
 		assert.Empty(t, annotationRecords(t, r, cluster))
 	})
 
+	t.Run("cluster copy stays when the deployment cannot store the record", func(t *testing.T) {
+		t.Parallel()
+		nm, _, _, md, cluster := workerGraph("worker-1", "uid-1", strings.Repeat("e", failurepropagation.MaxFailureMessageLength))
+		r := newAnnotationReconciler(t, nm, cluster)
+		_, err := r.Reconcile(context.Background(), requestFor(nm))
+		require.NoError(t, err)
+		require.Len(t, annotationRecords(t, r, cluster), 1)
+
+		md.Annotations["unrelated"] = strings.Repeat("a", 250*1024)
+		require.NoError(t, r.Create(context.Background(), md))
+		_, err = r.Reconcile(context.Background(), requestFor(nm))
+		require.NoError(t, err)
+		assert.Empty(t, annotationRecords(t, r, md))
+		require.Len(t, annotationRecords(t, r, cluster), 1)
+		assert.Equal(t, types.UID("uid-1"), annotationRecords(t, r, cluster)[0].Spec.NutanixMachineRef.UID)
+	})
+
 	t.Run("restart sweep marks a cluster copy deleted", func(t *testing.T) {
 		t.Parallel()
 		sibling := failingAnnotationMachine("sibling", "uid-sibling", "failed to create VM sibling: task failed")
@@ -344,6 +361,36 @@ func TestAnnotationReconcileDropsTheRecordWhenOtherAnnotationsFillTheBudget(t *t
 	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(md), current))
 	assert.Equal(t, md.Annotations["unrelated"], current.Annotations["unrelated"])
 	assert.Empty(t, annotationRecords(t, r, md))
+}
+
+func TestAnnotationReconcileKeepsAStoredRecordThatNoLongerFits(t *testing.T) {
+	t.Parallel()
+	message := strings.Repeat("e", failurepropagation.MaxFailureMessageLength)
+	md := workerDeployment("prod-md-0", "md-uid")
+	md.Annotations["unrelated"] = strings.Repeat("a", 250*1024)
+	md.Annotations[failurepropagation.AnnotationKey] = mustAnnotationDocument(t, failurepropagation.FailureRecord{
+		Spec: failurepropagation.NutanixMachineFailureSpec{
+			NutanixMachineRef: failurepropagation.FailureObjectRef{Name: "worker-1", UID: "uid-1"},
+		},
+		Status: failurepropagation.NutanixMachineFailureStatus{
+			FailureReason:  "CreateError",
+			FailureMessage: message,
+		},
+	})
+	cluster := &capiv1beta2.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "ns", UID: "cluster-uid"}}
+	nm := failingAnnotationMachine("worker-1", "uid-1", message)
+	nm.Labels = map[string]string{
+		capiv1beta2.ClusterNameLabel:           "prod",
+		capiv1beta2.MachineDeploymentNameLabel: "prod-md-0",
+	}
+	r := newAnnotationReconciler(t, nm, md, cluster)
+
+	_, err := r.Reconcile(context.Background(), requestFor(nm))
+	require.NoError(t, err)
+	records := annotationRecords(t, r, md)
+	require.Len(t, records, 1)
+	assert.Equal(t, types.UID("uid-1"), records[0].Spec.NutanixMachineRef.UID)
+	assert.Equal(t, message, records[0].Status.FailureMessage)
 }
 
 func TestAnnotationReconcileRequeuesWhenParentCannotBeResolved(t *testing.T) {

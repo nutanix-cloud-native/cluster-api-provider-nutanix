@@ -334,6 +334,11 @@ func (r *NutanixMachineFailureAnnotationReconciler) markAbsentOnParent(ctx conte
 	if parent.GetAnnotations()[failurepropagation.AnnotationKey] == "" {
 		return nil
 	}
+	// The list already has the annotation. GET only when a UID would change.
+	listed := decodeFailureDocument(ctx, parent)
+	if !markAbsentUIDs(listed.Records, live) {
+		return nil
+	}
 	key := client.ObjectKeyFromObject(parent)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current, err := r.freshParent(ctx, parent, key)
@@ -546,10 +551,24 @@ func (r *NutanixMachineFailureAnnotationReconciler) apply(ctx context.Context, n
 	if err := r.upsert(ctx, parent, record); err != nil {
 		return err
 	}
-	// A MachineDeployment that appears after a Cluster fallback must not leave
-	// the earlier copy behind. Later reconciles, including after a restart,
-	// only update the parent resolved for the machine.
+	// upsert succeeds even when the size budget drops this UID. A fallback copy
+	// is the only remaining copy in that case, so leave it until the resolved
+	// parent document actually contains the UID.
+	if !r.parentHasUID(ctx, parent, record.Spec.NutanixMachineRef.UID) {
+		return nil
+	}
 	return r.dropUIDFromOtherParents(ctx, nm.Namespace, parent, record.Spec.NutanixMachineRef.UID)
+}
+
+func (r *NutanixMachineFailureAnnotationReconciler) parentHasUID(ctx context.Context, parent client.Object, uid types.UID) bool {
+	if uid == "" {
+		return false
+	}
+	current, err := r.freshParent(ctx, parent, client.ObjectKeyFromObject(parent))
+	if err != nil {
+		return false
+	}
+	return recordsHaveUID(decodeFailureDocument(ctx, current), uid)
 }
 
 func (r *NutanixMachineFailureAnnotationReconciler) upsert(ctx context.Context, parent client.Object, record failurepropagation.FailureRecord) error {
@@ -687,7 +706,8 @@ func (r *NutanixMachineFailureAnnotationReconciler) freshParent(ctx context.Cont
 
 func (r *NutanixMachineFailureAnnotationReconciler) writeDocument(ctx context.Context, parent client.Object, doc failurepropagation.FailureDocument) error {
 	budget := failurepropagation.AnnotationBudget(parent.GetAnnotations())
-	fitted, dropped := failurepropagation.FitRecordsWithin(doc.Records, budget)
+	stored := decodeFailureDocument(ctx, parent)
+	fitted, dropped := failurepropagation.FitRecordsWithin(doc.Records, budget, stored.Records)
 	for _, record := range dropped {
 		ctrl.LoggerFrom(ctx).Info("dropped NutanixMachine failure record to fit the annotation size budget",
 			"parent", client.ObjectKeyFromObject(parent),
@@ -702,8 +722,12 @@ func (r *NutanixMachineFailureAnnotationReconciler) writeDocument(ctx context.Co
 		return fmt.Errorf("encode failure annotation: %w", err)
 	}
 	if len(raw) > budget {
-		return fmt.Errorf("failure annotation needs %d bytes and %s %s has %d bytes free",
-			len(raw), parent.GetObjectKind().GroupVersionKind().Kind, client.ObjectKeyFromObject(parent), budget)
+		ctrl.LoggerFrom(ctx).Info("kept the stored failure annotation; the next drop would erase the last stored record",
+			"parent", client.ObjectKeyFromObject(parent),
+			"budgetBytes", budget,
+			"bytes", len(raw),
+		)
+		return nil
 	}
 	annotations := parent.GetAnnotations()
 	if annotations[failurepropagation.AnnotationKey] == string(raw) {

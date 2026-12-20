@@ -38,7 +38,7 @@ func TestFitRecordsDropsOldestDeletedBeforeLive(t *testing.T) {
 	raw, err := json.Marshal(FailureDocument{Records: records[:2]})
 	require.NoError(t, err)
 
-	kept, dropped := fitRecords(records, len(raw))
+	kept, dropped := fitRecords(records, len(raw), nil)
 	require.Len(t, dropped, 1)
 	assert.Equal(t, types.UID("old-deleted"), dropped[0].Spec.NutanixMachineRef.UID)
 	require.Len(t, kept, 2)
@@ -58,11 +58,28 @@ func TestFitRecordsDropsOldestLiveWhenDeletesAreGone(t *testing.T) {
 	one, err := json.Marshal(FailureDocument{Records: records[:1]})
 	require.NoError(t, err)
 
-	kept, dropped := fitRecords(records, len(one))
+	kept, dropped := fitRecords(records, len(one), nil)
 	require.Len(t, dropped, 1)
 	assert.Equal(t, types.UID("older-live"), dropped[0].Spec.NutanixMachineRef.UID)
 	require.Len(t, kept, 1)
 	assert.Equal(t, types.UID("newer-live"), kept[0].Spec.NutanixMachineRef.UID)
+}
+
+func TestFitRecordsKeepsTheLastStoredRecord(t *testing.T) {
+	t.Parallel()
+	stored := sizedRecord("stored", time.Now(), false)
+	olderIncoming := sizedRecord("incoming", time.Now().Add(-time.Hour), false)
+
+	kept, dropped := fitRecords([]FailureRecord{stored, olderIncoming}, 1, storedUIDs([]FailureRecord{stored}))
+	require.Len(t, dropped, 1)
+	assert.Equal(t, types.UID("incoming"), dropped[0].Spec.NutanixMachineRef.UID)
+	require.Len(t, kept, 1)
+	assert.Equal(t, types.UID("stored"), kept[0].Spec.NutanixMachineRef.UID)
+
+	kept, dropped = fitRecords([]FailureRecord{stored}, 1, storedUIDs([]FailureRecord{stored}))
+	assert.Empty(t, dropped)
+	require.Len(t, kept, 1)
+	assert.Equal(t, types.UID("stored"), kept[0].Spec.NutanixMachineRef.UID)
 }
 
 func TestAnnotationBudgetShrinksForOtherAnnotations(t *testing.T) {

@@ -181,6 +181,11 @@ The observer looks at a NutanixMachine snapshot and decides:
 - a v1beta2 condition with status False, a message, and a non-progress reason
 - `capx.nutanix.com/vm-create-failure-count` greater than zero
 
+A retry that is still in progress is stored too. `NoAvailableGPUs` while CAPX
+is retrying, and `VMProvisionedTaskFailed` before `failureReason` is set, become
+records. A later success marks that record recovered. The record stays on the
+parent until retention drops it.
+
 **On deletion only**, if there is no failure text yet but a Prism create was in
 flight (`capx.nutanix.com/vm-creation-task-id` set, machine not Ready), write
 reason `RemovedDuringVMCreate`. An in-flight create that is still running does
@@ -263,11 +268,17 @@ while the machine still existed remain on the parent.
 - At most **10** deleted records are kept. Oldest deleted records go first.
 - The serialized annotation is also capped at 192 KiB. That cap shrinks by the
   bytes already used by the parent's other annotations, so the annotations map
-  stays under Kubernetes' 256 KiB limit. A failed write would leave the parent
-  stuck.
+  stays under Kubernetes' 256 KiB limit.
 - If the document is still over that byte budget after deleted records are
   dropped, oldest records are dropped even when the machine is still live.
-  Each drop is logged.
+  Each drop is logged. The last record already stored on the parent is not
+  dropped. Replacing it with an empty document would erase a failure that fit
+  when it was written.
+- A copy on another parent is removed only after the resolved parent's document
+  contains that machine UID. A record that was dropped to fit the budget does
+  not take the fallback copy with it.
+- The sweep reads the annotation already returned by the list. It GETs a parent
+  only when a UID would be marked deleted.
 - Corrupt or unreadable annotation JSON is logged and then replaced by a valid
   document on the next successful write.
 - Identical content is not patched again (avoids annotation thrash).
