@@ -29,9 +29,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	capiv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1" //nolint:staticcheck // v1beta1 conditions carry severity
@@ -208,6 +210,79 @@ func TestAnnotationReconcileControlPlaneClusterAndMissingParent(t *testing.T) {
 		assert.Contains(t, records[0].Status.FailureMessage, "missing-image")
 	})
 
+	t.Run("deployment appears and removes the cluster copy", func(t *testing.T) {
+		t.Parallel()
+		nm, _, _, md, cluster := workerGraph("worker-1", "uid-1", `failed to get system disk image "missing-image": not found`)
+		r := newAnnotationReconciler(t, nm, cluster)
+
+		_, err := r.Reconcile(context.Background(), requestFor(nm))
+		require.NoError(t, err)
+		require.Len(t, annotationRecords(t, r, cluster), 1)
+
+		require.NoError(t, r.Create(context.Background(), md))
+		_, err = r.Reconcile(context.Background(), requestFor(nm))
+		require.NoError(t, err)
+		require.Len(t, annotationRecords(t, r, md), 1)
+		assert.Empty(t, annotationRecords(t, r, cluster))
+	})
+
+	t.Run("restart sweep marks a cluster copy deleted", func(t *testing.T) {
+		t.Parallel()
+		sibling := failingAnnotationMachine("sibling", "uid-sibling", "failed to create VM sibling: task failed")
+		sibling.Labels = map[string]string{
+			capiv1beta2.ClusterNameLabel:           "prod",
+			capiv1beta2.MachineDeploymentNameLabel: "prod-md-0",
+		}
+		md := workerDeployment("prod-md-0", "md-uid")
+		cluster := &capiv1beta2.Cluster{ObjectMeta: metav1.ObjectMeta{
+			Name: "prod", Namespace: "ns", UID: "cluster-uid",
+			Annotations: map[string]string{
+				failurepropagation.AnnotationKey: mustAnnotationDocument(t, failurepropagation.FailureRecord{
+					Spec: failurepropagation.NutanixMachineFailureSpec{
+						ClusterName:       "prod",
+						NutanixMachineRef: failurepropagation.FailureObjectRef{Name: "gone", UID: "uid-gone"},
+					},
+					Status: failurepropagation.NutanixMachineFailureStatus{
+						FailureReason:  "CreateError",
+						FailureMessage: "image missing",
+					},
+				}),
+			},
+		}}
+		// A new reconciler has no tombstone. The deleted machine is not in the client.
+		r := newAnnotationReconciler(t, sibling, md, cluster)
+
+		_, err := r.Reconcile(context.Background(), requestFor(sibling))
+		require.NoError(t, err)
+		var gone failurepropagation.FailureRecord
+		for _, record := range annotationRecords(t, r, cluster) {
+			if record.Spec.NutanixMachineRef.UID == "uid-gone" {
+				gone = record
+			}
+		}
+		require.Equal(t, types.UID("uid-gone"), gone.Spec.NutanixMachineRef.UID)
+		assert.True(t, gone.Status.MachineDeleted)
+		assert.True(t, gone.Status.FailurePresentAtDeletion)
+	})
+
+	t.Run("missing kubeadm control plane api falls back to cluster", func(t *testing.T) {
+		t.Parallel()
+		nm := failingAnnotationMachine("cp-1", "uid-cp", "failed to create VM cp-1: task failed")
+		nm.Labels = map[string]string{
+			capiv1beta2.ClusterNameLabel:             "prod",
+			capiv1beta2.MachineControlPlaneNameLabel: "prod-cp",
+		}
+		cluster := &capiv1beta2.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "ns", UID: "cluster-uid"}}
+		r := newAnnotationReconciler(t, nm, cluster)
+		r.Client = kcpMissingClient{Client: r.Client}
+
+		_, err := r.Reconcile(context.Background(), requestFor(nm))
+		require.NoError(t, err)
+		records := annotationRecords(t, r, cluster)
+		require.Len(t, records, 1)
+		assert.Equal(t, types.UID("uid-cp"), records[0].Spec.NutanixMachineRef.UID)
+	})
+
 	t.Run("cluster missing", func(t *testing.T) {
 		t.Parallel()
 		nm := failingAnnotationMachine("worker-1", "uid-1", `failed to get system disk image "missing-image": not found`)
@@ -218,6 +293,57 @@ func TestAnnotationReconcileControlPlaneClusterAndMissingParent(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not available yet")
 	})
+}
+
+func TestAnnotationReconcileBoundsTheAnnotationBySize(t *testing.T) {
+	t.Parallel()
+	md := workerDeployment("prod-md-0", "md-uid")
+	cluster := &capiv1beta2.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "ns", UID: "cluster-uid"}}
+	message := strings.Repeat("e", failurepropagation.MaxFailureMessageLength)
+	objs := []client.Object{md, cluster}
+	var names []string
+	for i := 0; i < 40; i++ {
+		name := fmt.Sprintf("worker-%02d", i)
+		names = append(names, name)
+		nm := failingAnnotationMachine(name, "uid-"+name, message)
+		nm.Labels = map[string]string{
+			capiv1beta2.ClusterNameLabel:           "prod",
+			capiv1beta2.MachineDeploymentNameLabel: "prod-md-0",
+		}
+		objs = append(objs, nm)
+	}
+	r := newAnnotationReconciler(t, objs...)
+	for _, name := range names {
+		_, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: name}})
+		require.NoError(t, err)
+	}
+	current := md.DeepCopy()
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(md), current))
+	raw := current.Annotations[failurepropagation.AnnotationKey]
+	assert.LessOrEqual(t, len(raw), failurepropagation.MaxAnnotationBytes)
+	records := annotationRecords(t, r, md)
+	assert.Less(t, len(records), 40)
+	assert.Equal(t, types.UID("uid-"+names[len(names)-1]), records[len(records)-1].Spec.NutanixMachineRef.UID)
+}
+
+func TestAnnotationReconcileDropsTheRecordWhenOtherAnnotationsFillTheBudget(t *testing.T) {
+	t.Parallel()
+	md := workerDeployment("prod-md-0", "md-uid")
+	md.Annotations["unrelated"] = strings.Repeat("a", 250*1024)
+	cluster := &capiv1beta2.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "ns", UID: "cluster-uid"}}
+	nm := failingAnnotationMachine("worker-1", "uid-1", strings.Repeat("e", failurepropagation.MaxFailureMessageLength))
+	nm.Labels = map[string]string{
+		capiv1beta2.ClusterNameLabel:           "prod",
+		capiv1beta2.MachineDeploymentNameLabel: "prod-md-0",
+	}
+	r := newAnnotationReconciler(t, nm, md, cluster)
+
+	_, err := r.Reconcile(context.Background(), requestFor(nm))
+	require.NoError(t, err)
+	current := md.DeepCopy()
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(md), current))
+	assert.Equal(t, md.Annotations["unrelated"], current.Annotations["unrelated"])
+	assert.Empty(t, annotationRecords(t, r, md))
 }
 
 func TestAnnotationReconcileRequeuesWhenParentCannotBeResolved(t *testing.T) {
@@ -1004,6 +1130,37 @@ func getDeployment(t *testing.T, r *NutanixMachineFailureAnnotationReconciler, m
 	got := &capiv1beta2.MachineDeployment{}
 	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(md), got))
 	return got
+}
+
+func mustAnnotationDocument(t *testing.T, records ...failurepropagation.FailureRecord) string {
+	t.Helper()
+	raw, err := json.Marshal(failurepropagation.FailureDocument{Records: records})
+	require.NoError(t, err)
+	return string(raw)
+}
+
+type kcpMissingClient struct {
+	client.Client
+}
+
+func (c kcpMissingClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if u, ok := obj.(*unstructured.Unstructured); ok && u.GetKind() == kubeadmControlPlaneKind {
+		return &meta.NoKindMatchError{
+			GroupKind:        schema.GroupKind{Group: kubeadmControlPlaneGroup, Kind: kubeadmControlPlaneKind},
+			SearchedVersions: []string{kubeadmControlPlaneVersion},
+		}
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c kcpMissingClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if u, ok := list.(*unstructured.UnstructuredList); ok && strings.Contains(u.GetAPIVersion(), kubeadmControlPlaneGroup) {
+		return &meta.NoKindMatchError{
+			GroupKind:        schema.GroupKind{Group: kubeadmControlPlaneGroup, Kind: kubeadmControlPlaneKind},
+			SearchedVersions: []string{kubeadmControlPlaneVersion},
+		}
+	}
+	return c.Client.List(ctx, list, opts...)
 }
 
 func annotationRecords(t *testing.T, r *NutanixMachineFailureAnnotationReconciler, obj client.Object) []failurepropagation.FailureRecord {

@@ -164,7 +164,9 @@ same name gets a new entry. The previous entry stays and is marked deleted.
 | `failurePresentAtDeletion` | True when the error was still active at removal |
 | `recovered` | True when a later observation saw the failure clear while the object still existed |
 
-Messages are truncated at 8192 bytes with a clear suffix when needed.
+`failureMessage` and `machineFailureMessage` are truncated at 8192 bytes.
+Condition messages copied into the record are truncated at 1024 bytes. The
+truncation suffix is included in those limits.
 
 ## When a record is written
 
@@ -232,10 +234,19 @@ uses an in-memory tombstone keyed by namespaced name **and UID**:
    A name-only `DeleteStateUnknown` stub marks other UIDs of that name on every
    durable parent in the namespace, including a Cluster record written before
    the MachineDeployment existed.
-4. Every live reconcile also compares the resolved parent's records with the
-   NutanixMachines still in the namespace and marks UIDs that are gone. That
-   covers a process restart, which drops the in-memory tombstone. A later live
-   observation of a UID clears `machineDeleted` if the machine is still running.
+4. Every live reconcile compares every MachineDeployment, KubeadmControlPlane,
+   and Cluster in the namespace with the NutanixMachines that still exist and
+   marks UIDs that are gone. The scan is not limited to the parent resolved for
+   the machine being reconciled, so a Cluster copy written before the
+   MachineDeployment existed is marked after a restart, when the in-memory
+   tombstone is gone. A later live observation of a UID clears `machineDeleted`
+   if the machine is still running.
+5. Once the record is written to the resolved parent, the same UID is removed
+   from the other durable parents. A Cluster fallback copy does not linger
+   after the MachineDeployment or KubeadmControlPlane appears.
+6. If the KubeadmControlPlane v1beta2 API is not served, that lookup is treated
+   like a missing object and the record is stored on the Cluster. A management
+   cluster whose control-plane CRD is v1beta1-only can still keep the error.
 
 No finalizer is added. MHC can delete the Machine even if this controller is
 down. If a reconcile already wrote the annotation during the failure window, the
@@ -249,11 +260,16 @@ while the machine still existed remain on the parent.
 
 ## Retention
 
-- At most **10** records per parent annotation.
-- Only **deleted** entries are pruned to satisfy the cap (oldest first).
-- Entries for machines that still exist are never pruned to satisfy the cap.
-- Corrupt or unreadable annotation JSON is replaced by a valid document on the
-  next successful write.
+- At most **10** deleted records are kept. Oldest deleted records go first.
+- The serialized annotation is also capped at 192 KiB. That cap shrinks by the
+  bytes already used by the parent's other annotations, so the annotations map
+  stays under Kubernetes' 256 KiB limit. A failed write would leave the parent
+  stuck.
+- If the document is still over that byte budget after deleted records are
+  dropped, oldest records are dropped even when the machine is still live.
+  Each drop is logged.
+- Corrupt or unreadable annotation JSON is logged and then replaced by a valid
+  document on the next successful write.
 - Identical content is not patched again (avoids annotation thrash).
 
 ## RBAC
@@ -278,9 +294,9 @@ It does not need write permission on NutanixMachine or Machine.
 - Parent objects are patched with `client.MergeFromWithOptions` and an
   optimistic `resourceVersion` check, so two machines writing the same parent
   retry instead of replacing each other's records.
-- Annotation size is bounded by the record cap and message truncation. Kubernetes
-  annotation values are limited to about 256 KB; 10 records with truncated
-  messages stay well under that limit for expected content.
+- Annotation size is bounded by truncating messages and by dropping records
+  until the JSON is at most 192 KiB. A pool of machines that fail together
+  cannot make the parent annotation unwritable.
 
 ## Operational use
 

@@ -355,15 +355,24 @@ func TestObserveTruncatesLongMessage(t *testing.T) {
 	got := Observe(nm, false)
 	require.True(t, got.Record)
 	assert.True(t, got.Status.FailureMessageTruncated)
-	assert.LessOrEqual(t, len(got.Status.FailureMessage), MaxFailureMessageLength+len("…[truncated]"))
+	assert.LessOrEqual(t, len(got.Status.FailureMessage), MaxFailureMessageLength)
 	assert.Contains(t, got.Status.FailureMessage, "[truncated]")
-	assert.Equal(t, message, got.Status.MachineFailureMessage, "the machine status copy keeps the original text")
+	assert.LessOrEqual(t, len(got.Status.MachineFailureMessage), MaxFailureMessageLength)
+	assert.NotEqual(t, message, got.Status.MachineFailureMessage)
 
 	runeMessage := strings.Repeat("你", 10) + strings.Repeat("x", MaxFailureMessageLength)
 	nm.Status.FailureMessage = &runeMessage
 	got = Observe(nm, false)
 	assert.True(t, got.Status.FailureMessageTruncated)
 	assert.True(t, strings.HasSuffix(got.Status.FailureMessage, "[truncated]"))
+	assert.LessOrEqual(t, len(got.Status.FailureMessage), MaxFailureMessageLength)
+
+	longCondition := strings.Repeat("c", MaxConditionMessageLength*2)
+	v1beta1Mark(&nm.Status, infrav1.VMProvisionedTaskFailed, capiv1beta1.ConditionSeverityError, longCondition)
+	got = Observe(nm, false)
+	require.NotEmpty(t, got.Status.Conditions)
+	assert.LessOrEqual(t, len(got.Status.Conditions[0].Message), MaxConditionMessageLength)
+	assert.Contains(t, got.Status.Conditions[0].Message, "[truncated]")
 }
 
 func TestObserveReasonWithoutMessageUsesCondition(t *testing.T) {

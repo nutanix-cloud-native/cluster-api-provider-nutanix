@@ -27,8 +27,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
 	capiv1beta2 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/test/framework"
@@ -44,10 +42,6 @@ const missingFailurePropagationImage = "capx-missing-image-failure-propagation"
 // shortens that value so Machine Health Check actually deletes the machine
 // during the test. The failure annotation does not depend on the timeout.
 const failurePropagationNodeStartupTimeout = "1m0s"
-
-var kubeadmControlPlaneListGVK = schema.GroupVersionKind{
-	Group: "controlplane.cluster.x-k8s.io", Version: "v1beta2", Kind: "KubeadmControlPlaneList",
-}
 
 var _ = Describe("NutanixMachine failure propagation", Label("failure-propagation"), func() {
 	const specName = "failure-propagation"
@@ -103,11 +97,14 @@ var _ = Describe("NutanixMachine failure propagation", Label("failure-propagatio
 
 		c := bootstrapClusterProxy.GetClient()
 		var failed infrav1.NutanixMachine
-		By("waiting for CAPX to set the existing NutanixMachine failure status")
+		By("waiting for CAPX to set the worker NutanixMachine failure status")
 		Eventually(func(g Gomega) {
 			list := &infrav1.NutanixMachineList{}
 			g.Expect(c.List(ctx, list, client.InNamespace(namespace.Name))).To(Succeed())
 			for i := range list.Items {
+				if list.Items[i].Labels[capiv1beta2.MachineDeploymentNameLabel] == "" {
+					continue
+				}
 				message := ""
 				if list.Items[i].Status.FailureMessage != nil {
 					message = *list.Items[i].Status.FailureMessage
@@ -120,11 +117,13 @@ var _ = Describe("NutanixMachine failure propagation", Label("failure-propagatio
 			}
 			g.Expect(failed.Name).NotTo(BeEmpty())
 		}).WithTimeout(8 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
+		workerDeployment := failed.Labels[capiv1beta2.MachineDeploymentNameLabel]
+		Expect(workerDeployment).NotTo(BeEmpty())
 
-		By("waiting for the parent annotation to copy that error without clearing the machine status")
+		By("waiting for the worker MachineDeployment annotation to copy that error without clearing the machine status")
 		var record failurepropagation.FailureRecord
 		Eventually(func(g Gomega) {
-			for _, candidate := range failureAnnotations(g, c, namespace.Name) {
+			for _, candidate := range machineDeploymentRecords(g, c, namespace.Name, workerDeployment) {
 				if candidate.Spec.NutanixMachineRef.UID == failed.UID {
 					record = candidate
 					return
@@ -132,6 +131,9 @@ var _ = Describe("NutanixMachine failure propagation", Label("failure-propagatio
 			}
 			g.Expect(record.Spec.NutanixMachineRef.Name).NotTo(BeEmpty())
 		}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
+		for _, candidate := range clusterFailureRecords(Default, c, namespace.Name, clusterName) {
+			Expect(candidate.Spec.NutanixMachineRef.UID).NotTo(Equal(failed.UID))
+		}
 
 		Expect(record.Status.FailureMessage).To(ContainSubstring(missingFailurePropagationImage))
 		Expect(record.Status.FailedResources).To(ContainElement(failurepropagation.FailureResourceImage))
@@ -154,9 +156,9 @@ var _ = Describe("NutanixMachine failure propagation", Label("failure-propagatio
 			g.Expect(err).To(HaveOccurred(), "NutanixMachine %s is still present", failed.Name)
 		}).WithTimeout(8 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
 
-		By("confirming the parent annotation still has the image error")
+		By("confirming the worker MachineDeployment annotation still has the image error")
 		var preserved failurepropagation.FailureRecord
-		for _, candidate := range failureAnnotations(Default, c, namespace.Name) {
+		for _, candidate := range machineDeploymentRecords(Default, c, namespace.Name, workerDeployment) {
 			if candidate.Spec.NutanixMachineRef.UID == failed.UID {
 				preserved = candidate
 				break
@@ -172,27 +174,17 @@ var _ = Describe("NutanixMachine failure propagation", Label("failure-propagatio
 	})
 })
 
-func failureAnnotations(g Gomega, c client.Client, namespace string) []failurepropagation.FailureRecord {
-	var records []failurepropagation.FailureRecord
-	mdList := &capiv1beta2.MachineDeploymentList{}
-	g.Expect(c.List(ctx, mdList, client.InNamespace(namespace))).To(Succeed())
-	for i := range mdList.Items {
-		records = append(records, decodeFailureAnnotation(mdList.Items[i].Annotations)...)
-	}
+func machineDeploymentRecords(g Gomega, c client.Client, namespace, name string) []failurepropagation.FailureRecord {
+	md := &capiv1beta2.MachineDeployment{}
+	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, md)).To(Succeed())
+	g.Expect(md.Spec.ClusterName).NotTo(BeEmpty())
+	return decodeFailureAnnotation(md.Annotations)
+}
 
-	clusterList := &capiv1beta2.ClusterList{}
-	g.Expect(c.List(ctx, clusterList, client.InNamespace(namespace))).To(Succeed())
-	for i := range clusterList.Items {
-		records = append(records, decodeFailureAnnotation(clusterList.Items[i].Annotations)...)
-	}
-
-	kcpList := &unstructured.UnstructuredList{}
-	kcpList.SetGroupVersionKind(kubeadmControlPlaneListGVK)
-	g.Expect(c.List(ctx, kcpList, client.InNamespace(namespace))).To(Succeed())
-	for i := range kcpList.Items {
-		records = append(records, decodeFailureAnnotation(kcpList.Items[i].GetAnnotations())...)
-	}
-	return records
+func clusterFailureRecords(g Gomega, c client.Client, namespace, name string) []failurepropagation.FailureRecord {
+	cluster := &capiv1beta2.Cluster{}
+	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, cluster)).To(Succeed())
+	return decodeFailureAnnotation(cluster.Annotations)
 }
 
 func decodeFailureAnnotation(annotations map[string]string) []failurepropagation.FailureRecord {

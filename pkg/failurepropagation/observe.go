@@ -92,13 +92,14 @@ func Observe(nm *infrav1.NutanixMachine, deleted bool) Observation {
 	}
 
 	message, truncated := truncate(message, MaxFailureMessageLength)
+	machineMessage, _ := truncate(deref(nm.Status.FailureMessage), MaxFailureMessageLength)
 	status := NutanixMachineFailureStatus{
 		FailureReason:            reason,
 		FailureMessage:           message,
 		FailureMessageTruncated:  truncated,
 		FailureReasonSource:      source,
 		MachineFailureReason:     deref(nm.Status.FailureReason),
-		MachineFailureMessage:    deref(nm.Status.FailureMessage),
+		MachineFailureMessage:    machineMessage,
 		FailedResources:          failed,
 		InvolvedResources:        involvedResources(nm),
 		Conditions:               conditions,
@@ -294,13 +295,14 @@ func failureConditions(nm *infrav1.NutanixMachine) []FailureConditionSnapshot {
 		if c.Status != corev1.ConditionFalse && c.Status != corev1.ConditionUnknown {
 			continue
 		}
+		message, _ := truncate(c.Message, MaxConditionMessageLength)
 		out = append(out, FailureConditionSnapshot{
 			Source:   conditionSourceV1Beta1,
 			Type:     string(c.Type),
 			Status:   string(c.Status),
 			Severity: string(c.Severity),
 			Reason:   c.Reason,
-			Message:  c.Message,
+			Message:  message,
 		})
 	}
 	if nm.Status.V1Beta2 == nil {
@@ -314,12 +316,13 @@ func failureConditions(nm *infrav1.NutanixMachine) []FailureConditionSnapshot {
 		if c.Status != metav1.ConditionFalse || c.Message == "" {
 			continue
 		}
+		message, _ := truncate(c.Message, MaxConditionMessageLength)
 		out = append(out, FailureConditionSnapshot{
 			Source:  conditionSourceV1Beta2,
 			Type:    c.Type,
 			Status:  string(c.Status),
 			Reason:  c.Reason,
-			Message: c.Message,
+			Message: message,
 		})
 	}
 	return out
@@ -538,10 +541,10 @@ func truncate(message string, maxLen int) (string, bool) {
 		return message, false
 	}
 	const suffix = "…[truncated]"
-	cut := maxLen
-	if cut > len(message) {
-		cut = len(message)
+	if maxLen <= len(suffix) {
+		return suffix[:maxLen], true
 	}
+	cut := maxLen - len(suffix)
 	for cut > 0 && !utf8.RuneStart(message[cut]) {
 		cut--
 	}

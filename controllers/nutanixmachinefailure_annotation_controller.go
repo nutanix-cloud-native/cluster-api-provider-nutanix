@@ -253,7 +253,7 @@ func (r *NutanixMachineFailureAnnotationReconciler) markOtherUIDsOnParent(ctx co
 		if err != nil {
 			return err
 		}
-		doc := decodeFailureDocument(current)
+		doc := decodeFailureDocument(ctx, current)
 		if !markOtherUIDs(doc.Records, name, uid) {
 			return nil
 		}
@@ -318,14 +318,21 @@ func (r *NutanixMachineFailureAnnotationReconciler) persistDeleted(ctx context.C
 // machineDeleted false for the rest of the parent's life. A live observation
 // clears the bit again if the UID is still running.
 func (r *NutanixMachineFailureAnnotationReconciler) sweepParent(ctx context.Context, nm *infrav1.NutanixMachine) error {
-	parents := r.resolveParents(ctx, nm)
-	parent, err := r.parentObject(ctx, nm.Namespace, parents)
-	if err != nil || parent == nil {
-		return err
-	}
 	live, err := r.liveUIDs(ctx, nm.Namespace)
 	if err != nil {
 		return err
+	}
+	// Sweep every durable parent. A fallback copy on Cluster is not the parent
+	// resolved once the MachineDeployment exists, and a restart drops the
+	// tombstone that would otherwise have updated it.
+	return r.eachDurableParent(ctx, nm.Namespace, func(obj client.Object) error {
+		return r.markAbsentOnParent(ctx, obj, live)
+	})
+}
+
+func (r *NutanixMachineFailureAnnotationReconciler) markAbsentOnParent(ctx context.Context, parent client.Object, live map[types.UID]struct{}) error {
+	if parent.GetAnnotations()[failurepropagation.AnnotationKey] == "" {
+		return nil
 	}
 	key := client.ObjectKeyFromObject(parent)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -333,13 +340,92 @@ func (r *NutanixMachineFailureAnnotationReconciler) sweepParent(ctx context.Cont
 		if err != nil {
 			return err
 		}
-		doc := decodeFailureDocument(current)
+		doc := decodeFailureDocument(ctx, current)
 		if !markAbsentUIDs(doc.Records, live) {
 			return nil
 		}
 		doc.Records = pruneFailureRecords(doc.Records)
 		return r.writeDocument(ctx, current, doc)
 	})
+}
+
+func (r *NutanixMachineFailureAnnotationReconciler) dropUIDFromOtherParents(ctx context.Context, namespace string, keep client.Object, uid types.UID) error {
+	if uid == "" {
+		return nil
+	}
+	return r.eachDurableParent(ctx, namespace, func(obj client.Object) error {
+		if sameObject(obj, keep) {
+			return nil
+		}
+		return r.removeUIDFromParent(ctx, obj, uid)
+	})
+}
+
+func (r *NutanixMachineFailureAnnotationReconciler) removeUIDFromParent(ctx context.Context, parent client.Object, uid types.UID) error {
+	if parent.GetAnnotations()[failurepropagation.AnnotationKey] == "" {
+		return nil
+	}
+	if !recordsHaveUID(decodeFailureDocument(ctx, parent), uid) {
+		return nil
+	}
+	key := client.ObjectKeyFromObject(parent)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current, err := r.freshParent(ctx, parent, key)
+		if err != nil {
+			return err
+		}
+		doc := decodeFailureDocument(ctx, current)
+		kept := make([]failurepropagation.FailureRecord, 0, len(doc.Records))
+		removed := false
+		for i := range doc.Records {
+			if doc.Records[i].Spec.NutanixMachineRef.UID == uid {
+				removed = true
+				continue
+			}
+			kept = append(kept, doc.Records[i])
+		}
+		if !removed {
+			return nil
+		}
+		doc.Records = kept
+		return r.writeDocument(ctx, current, doc)
+	})
+}
+
+func (r *NutanixMachineFailureAnnotationReconciler) eachDurableParent(ctx context.Context, namespace string, fn func(client.Object) error) error {
+	mdList := &capiv1beta2.MachineDeploymentList{}
+	if err := r.List(ctx, mdList, client.InNamespace(namespace)); err != nil {
+		return err
+	}
+	for i := range mdList.Items {
+		if err := fn(&mdList.Items[i]); err != nil {
+			return err
+		}
+	}
+	clusterList := &capiv1beta2.ClusterList{}
+	if err := r.List(ctx, clusterList, client.InNamespace(namespace)); err != nil {
+		return err
+	}
+	for i := range clusterList.Items {
+		if err := fn(&clusterList.Items[i]); err != nil {
+			return err
+		}
+	}
+	kcpList := &unstructured.UnstructuredList{}
+	kcpList.SetAPIVersion(kubeadmControlPlaneGroup + "/" + kubeadmControlPlaneVersion)
+	kcpList.SetKind(kubeadmControlPlaneKind + "List")
+	if err := r.List(ctx, kcpList, client.InNamespace(namespace)); err != nil {
+		if missingAPIError(err) {
+			return nil
+		}
+		return err
+	}
+	for i := range kcpList.Items {
+		if err := fn(&kcpList.Items[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *NutanixMachineFailureAnnotationReconciler) liveUIDs(ctx context.Context, namespace string) (map[types.UID]struct{}, error) {
@@ -394,7 +480,7 @@ func (r *NutanixMachineFailureAnnotationReconciler) markUIDDeletedOnNamespacePar
 }
 
 func (r *NutanixMachineFailureAnnotationReconciler) markUIDDeletedOnParent(ctx context.Context, parent client.Object, uid types.UID) error {
-	if !recordsHaveUID(decodeFailureDocument(parent), uid) {
+	if !recordsHaveUID(decodeFailureDocument(ctx, parent), uid) {
 		return nil
 	}
 	key := client.ObjectKeyFromObject(parent)
@@ -403,7 +489,7 @@ func (r *NutanixMachineFailureAnnotationReconciler) markUIDDeletedOnParent(ctx c
 		if err != nil {
 			return err
 		}
-		doc := decodeFailureDocument(current)
+		doc := decodeFailureDocument(ctx, current)
 		if !markUID(doc.Records, uid, func(status *failurepropagation.NutanixMachineFailureStatus) bool {
 			if status.MachineDeleted {
 				return false
@@ -457,7 +543,13 @@ func (r *NutanixMachineFailureAnnotationReconciler) apply(ctx context.Context, n
 		return fmt.Errorf("no durable parent for NutanixMachine %s yet", client.ObjectKeyFromObject(nm))
 	}
 	record := failurepropagation.FailureRecord{Spec: annotationSpec(nm, parents), Status: obs.Status}
-	return r.upsert(ctx, parent, record)
+	if err := r.upsert(ctx, parent, record); err != nil {
+		return err
+	}
+	// A MachineDeployment that appears after a Cluster fallback must not leave
+	// the earlier copy behind. Later reconciles, including after a restart,
+	// only update the parent resolved for the machine.
+	return r.dropUIDFromOtherParents(ctx, nm.Namespace, parent, record.Spec.NutanixMachineRef.UID)
 }
 
 func (r *NutanixMachineFailureAnnotationReconciler) upsert(ctx context.Context, parent client.Object, record failurepropagation.FailureRecord) error {
@@ -467,7 +559,7 @@ func (r *NutanixMachineFailureAnnotationReconciler) upsert(ctx context.Context, 
 		if err != nil {
 			return err
 		}
-		doc := decodeFailureDocument(current)
+		doc := decodeFailureDocument(ctx, current)
 		doc.Records = upsertFailureRecord(doc.Records, record, metav1.Now())
 		// A deleted observation must not flag other UIDs. The live replacement
 		// can already have a record, and this write would mark that one deleted.
@@ -491,7 +583,7 @@ func (r *NutanixMachineFailureAnnotationReconciler) markRecovered(ctx context.Co
 		if err != nil {
 			return err
 		}
-		doc := decodeFailureDocument(current)
+		doc := decodeFailureDocument(ctx, current)
 		if !markUID(doc.Records, nm.UID, func(status *failurepropagation.NutanixMachineFailureStatus) bool {
 			if status.Recovered {
 				return false
@@ -527,7 +619,7 @@ func (r *NutanixMachineFailureAnnotationReconciler) markNameOnParent(ctx context
 		if err != nil {
 			return err
 		}
-		doc := decodeFailureDocument(current)
+		doc := decodeFailureDocument(ctx, current)
 		if !markName(doc.Records, name) {
 			return nil
 		}
@@ -579,7 +671,7 @@ func (r *NutanixMachineFailureAnnotationReconciler) markNameOnNamespaceParents(c
 }
 
 func (r *NutanixMachineFailureAnnotationReconciler) markNameIfPresent(ctx context.Context, obj client.Object, name string) (bool, error) {
-	if !recordsHaveName(decodeFailureDocument(obj), name) {
+	if !recordsHaveName(decodeFailureDocument(ctx, obj), name) {
 		return false, nil
 	}
 	return true, r.markNameOnParent(ctx, obj, name)
@@ -594,9 +686,24 @@ func (r *NutanixMachineFailureAnnotationReconciler) freshParent(ctx context.Cont
 }
 
 func (r *NutanixMachineFailureAnnotationReconciler) writeDocument(ctx context.Context, parent client.Object, doc failurepropagation.FailureDocument) error {
+	budget := failurepropagation.AnnotationBudget(parent.GetAnnotations())
+	fitted, dropped := failurepropagation.FitRecordsWithin(doc.Records, budget)
+	for _, record := range dropped {
+		ctrl.LoggerFrom(ctx).Info("dropped NutanixMachine failure record to fit the annotation size budget",
+			"parent", client.ObjectKeyFromObject(parent),
+			"nutanixMachine", record.Spec.NutanixMachineRef.Name,
+			"uid", record.Spec.NutanixMachineRef.UID,
+			"budgetBytes", budget,
+		)
+	}
+	doc.Records = fitted
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		return fmt.Errorf("encode failure annotation: %w", err)
+	}
+	if len(raw) > budget {
+		return fmt.Errorf("failure annotation needs %d bytes and %s %s has %d bytes free",
+			len(raw), parent.GetObjectKind().GroupVersionKind().Kind, client.ObjectKeyFromObject(parent), budget)
 	}
 	annotations := parent.GetAnnotations()
 	if annotations[failurepropagation.AnnotationKey] == string(raw) {
@@ -639,10 +746,10 @@ func (r *NutanixMachineFailureAnnotationReconciler) parentObject(ctx context.Con
 		if err == nil {
 			return obj, nil
 		}
-		if !apierrors.IsNotFound(err) {
+		if !apierrors.IsNotFound(err) && !missingAPIError(err) {
 			return nil, err
 		}
-		log.Info("KubeadmControlPlane not found, falling back to Cluster",
+		log.Info("KubeadmControlPlane unavailable, falling back to Cluster",
 			"kubeadmControlPlane", types.NamespacedName{Namespace: namespace, Name: parents.ControlPlaneName})
 	}
 	if parents.ClusterName == "" {
@@ -760,16 +867,36 @@ func annotationSpec(nm *infrav1.NutanixMachine, parents annotationParents) failu
 	return spec
 }
 
-func decodeFailureDocument(obj client.Object) failurepropagation.FailureDocument {
+func decodeFailureDocument(ctx context.Context, obj client.Object) failurepropagation.FailureDocument {
 	raw := obj.GetAnnotations()[failurepropagation.AnnotationKey]
 	if raw == "" {
 		return failurepropagation.FailureDocument{}
 	}
 	var doc failurepropagation.FailureDocument
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "ignoring invalid NutanixMachine failure annotation; the next write replaces it",
+			"parent", client.ObjectKeyFromObject(obj))
 		return failurepropagation.FailureDocument{}
 	}
 	return doc
+}
+
+func sameObject(a, b client.Object) bool {
+	return a.GetNamespace() == b.GetNamespace() && a.GetName() == b.GetName() && objectKind(a) == objectKind(b)
+}
+
+func objectKind(obj client.Object) string {
+	if gvk := obj.GetObjectKind().GroupVersionKind(); gvk.Kind != "" {
+		return gvk.Kind
+	}
+	switch obj.(type) {
+	case *capiv1beta2.MachineDeployment:
+		return "MachineDeployment"
+	case *capiv1beta2.Cluster:
+		return "Cluster"
+	default:
+		return fmt.Sprintf("%T", obj)
+	}
 }
 
 func upsertFailureRecord(records []failurepropagation.FailureRecord, incoming failurepropagation.FailureRecord, now metav1.Time) []failurepropagation.FailureRecord {

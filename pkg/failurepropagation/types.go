@@ -25,36 +25,30 @@ import (
 // the MachineDeployment, otherwise the control plane object, otherwise the Cluster.
 const AnnotationKey = "infrastructure.cluster.x-k8s.io/nutanix-failure-records"
 
-// MaxAnnotationRecords bounds the JSON stored in AnnotationKey.
+// MaxAnnotationRecords is how many deleted records are kept. Live records stay
+// until MaxAnnotationBytes requires a drop.
 const MaxAnnotationRecords = 10
 
 const (
-
-	// NutanixMachineFailureKind is the Kind of NutanixMachineFailure.
-
-	NutanixMachineFailureKind = "NutanixMachineFailure"
-
-	// NutanixMachineFailureNameLabel selects failure records by NutanixMachine name.
-
-	// The value stays after the NutanixMachine is deleted.
-
-	NutanixMachineFailureNameLabel = "infrastructure.cluster.x-k8s.io/nutanixmachine-name"
-
-	// NutanixMachineFailureUIDLabel selects the failure record for one NutanixMachine UID.
-
-	NutanixMachineFailureUIDLabel = "infrastructure.cluster.x-k8s.io/nutanixmachine-uid"
-
-	// MaxNutanixMachineFailuresPerCluster is how many deleted-machine failure
-
-	// records are retained for one Cluster. Records for machines that still
-
-	// exist are never removed to satisfy the cap.
-
-	MaxNutanixMachineFailuresPerCluster = 50
-
-	// MaxFailureMessageLength is the maximum failure message stored on a record.
-
+	// MaxFailureMessageLength is the maximum failure message stored on a record,
+	// including the truncation suffix.
 	MaxFailureMessageLength = 8192
+
+	// MaxConditionMessageLength bounds a copied condition message. The failure
+	// message already carries the primary text.
+	MaxConditionMessageLength = 1024
+
+	// MaxAnnotationBytes is the maximum JSON stored in AnnotationKey.
+	// Kubernetes rejects an annotations map past 256KiB. This leaves room for
+	// the key and the parent's other annotations. AnnotationBudget shrinks the
+	// allowance further when those other annotations are already large.
+	MaxAnnotationBytes = 192 * 1024
+
+	// AnnotationSizeLimit is the Kubernetes annotations map limit.
+	AnnotationSizeLimit = 256 * 1024
+
+	// AnnotationMargin is reserved so a later annotation on the parent still fits.
+	AnnotationMargin = 4 * 1024
 )
 
 // Failure reason sources. The machine status fields are copied when CAPX has
