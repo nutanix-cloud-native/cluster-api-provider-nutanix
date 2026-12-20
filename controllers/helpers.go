@@ -90,6 +90,18 @@ const (
 	// before setting failureReason. Attempts 1..max-1 wait gpuWaitRetryAfter.
 	maxGPUWaitAttempts = 4
 
+	// powerOnCapacityRetryAfter is how long CAPX waits between power-on failures
+	// caused by Prism capacity/scheduling shortage before calling PowerOn again.
+	// Durable annotation backoff avoids hammering Prism on every reconcile while
+	// still failing closed after maxPowerOnCapacityAttempts.
+	powerOnCapacityRetryAfter = 5 * time.Minute
+
+	// maxPowerOnCapacityAttempts is how many times CAPX tolerates a capacity /
+	// scheduling shortage at power-on before setting PowerOnError. Attempts
+	// 1..max-1 wait powerOnCapacityRetryAfter. GPU shortages use the GPU wait
+	// budget instead.
+	maxPowerOnCapacityAttempts = 4
+
 	ImageStateDeletePending    = "DELETE_PENDING"
 	ImageStateDeleteInProgress = "DELETE_IN_PROGRESS"
 
@@ -159,6 +171,18 @@ const (
 	// It survives the retry-after window so a later shortage can become terminal.
 	// Cleared once GetGPUList succeeds or the Machine fails closed.
 	GPUWaitFailureCountAnnotation = "capx.nutanix.com/gpu-wait-failure-count"
+
+	// VMPowerOnCapacityRetryAfterAnnotation is an RFC3339 timestamp. While it is in
+	// the future, CAPX must not call Prism PowerOn for capacity/scheduling retries.
+	// Durable across reconcile re-entry and controller restarts; RequeueAfter alone
+	// is not.
+	VMPowerOnCapacityRetryAfterAnnotation = "capx.nutanix.com/vm-power-on-capacity-retry-after"
+
+	// VMPowerOnCapacityFailureCountAnnotation counts confirmed power-on failures
+	// caused by Prism capacity/scheduling shortage. It survives the retry-after
+	// window so a later shortage can become terminal. Cleared once power-on
+	// succeeds. Separate from the GPU wait and VM create budgets.
+	VMPowerOnCapacityFailureCountAnnotation = "capx.nutanix.com/vm-power-on-capacity-failure-count"
 
 	metroFailureDomainPrefix         = "NutanixMetro/"
 	metroSiteFailureDomainPrefix     = "NutanixMetroSite/"
@@ -367,6 +391,24 @@ func gpuWaitFailureCount(nm *infrav1.NutanixMachine) int {
 		return 0
 	}
 	return annotationFailureCount(nm.Annotations, GPUWaitFailureCountAnnotation)
+}
+
+// remainingPowerOnCapacityBackoff returns how long CAPX must wait before another
+// PowerOn after a capacity/scheduling shortage.
+func remainingPowerOnCapacityBackoff(nm *infrav1.NutanixMachine, now time.Time) (time.Duration, bool) {
+	if nm == nil {
+		return 0, false
+	}
+	return remainingAnnotationBackoff(nm.Annotations, VMPowerOnCapacityRetryAfterAnnotation, now)
+}
+
+// powerOnCapacityFailureCount returns the persisted count of power-on capacity /
+// scheduling shortage observations.
+func powerOnCapacityFailureCount(nm *infrav1.NutanixMachine) int {
+	if nm == nil {
+		return 0
+	}
+	return annotationFailureCount(nm.Annotations, VMPowerOnCapacityFailureCountAnnotation)
 }
 
 // DeleteVM deletes a VM and is invoked by the NutanixMachineReconciler

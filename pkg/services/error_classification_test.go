@@ -93,6 +93,52 @@ func TestIsGPUInsufficientResources(t *testing.T) {
 	}
 }
 
+func TestIsCapacityShortage(t *testing.T) {
+	task := func(codes ...string) error {
+		msgs := make([]converged.PrismMessage, 0, len(codes))
+		for _, c := range codes {
+			msgs = append(msgs, converged.PrismMessage{Code: c})
+		}
+		return &converged.TaskFailedError{TaskUUID: "task-1", Messages: msgs}
+	}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "VMM-34418 no schedulable host", err: task("VMM-34418"), want: true},
+		{name: "VMM-30118 insufficient resources", err: task("VMM-30118"), want: true},
+		{name: "VMM-31304 resource shortage", err: task("VMM-31304"), want: true},
+		{name: "VMM-30804 GPU insufficient", err: task("VMM-30804"), want: true},
+		{name: "child VMM-34418", err: &EnrichedTaskError{
+			Err:      task("VMM-10011"),
+			Parent:   []converged.PrismMessage{{Code: "VMM-10011"}},
+			Children: []converged.PrismMessage{{Code: "VMM-34418"}},
+		}, want: true},
+		{name: "another terminal code wins", err: task("VMM-34418", "VMM-30102"), want: false},
+		{name: "VMM-34418 with VMM-10000", err: task("VMM-10000", "VMM-34418"), want: true},
+		{name: "retriable non-capacity", err: task("VMM-10011"), want: false},
+		{name: "ENTITY_MISMATCH not capacity", err: task("VMM-30710"), want: false},
+		{name: "terminal invalid argument", err: task("VMM-30102"), want: false},
+		{name: "nil", err: nil, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsCapacityShortage(tt.err))
+		})
+	}
+}
+
+func TestCapacityShortageCodesAreRetriable(t *testing.T) {
+	for code := range capacityShortageCodes {
+		t.Run(code, func(t *testing.T) {
+			class, ok := lookupCode(code)
+			require.True(t, ok, "capacity code must be in the VMM code table")
+			assert.Equal(t, ClassRetriable, class)
+		})
+	}
+}
+
 func TestClassifyError_TaskVMM10000OnParentAndChildIsRetriable(t *testing.T) {
 	parent := []converged.PrismMessage{{Code: "VMM-10000", Message: "internal error"}}
 	err := &EnrichedTaskError{

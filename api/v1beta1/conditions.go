@@ -119,6 +119,11 @@ const (
 	// are currently unused. This is transient: CAPX should requeue until a GPU frees.
 	NoAvailableGPUs = "NoAvailableGPUs"
 
+	// PowerOnCapacityShortage indicates Prism could not power on the VM because of a
+	// capacity or scheduling shortage. This is transient: CAPX retries with a bounded
+	// budget before setting PowerOnError.
+	PowerOnCapacityShortage = "PowerOnCapacityShortage"
+
 	// VMAddressesAssignedCondition shows the status of the process of assigning the VM addresses
 	VMAddressesAssignedCondition capiv1beta1.ConditionType = "VMAddressesAssigned"
 
