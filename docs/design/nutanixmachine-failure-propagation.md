@@ -64,9 +64,15 @@ infrastructure.cluster.x-k8s.io/nutanix-failure-records
 Parent selection (first that exists):
 
 1. **MachineDeployment** — worker machines
-2. **KubeadmControlPlane** — control-plane machines
-3. **Cluster** — fallback when neither owner is present, or when the labeled
-   MachineDeployment / KubeadmControlPlane has already been deleted
+2. **KubeadmControlPlane** (`controlplane.cluster.x-k8s.io/v1beta2`) —
+   control-plane machines
+3. **Cluster** — fallback when neither owner is present, when the labeled
+   MachineDeployment or KubeadmControlPlane is already gone, or when the
+   KubeadmControlPlane v1beta2 API is not served
+
+A missing KubeadmControlPlane API is treated like NotFound. A management
+cluster whose control-plane CRD is v1beta1-only still stores the error on the
+Cluster.
 
 If no parent can be resolved, reconcile returns an error so the work is
 retried. It does not succeed and drop the failure.
@@ -83,12 +89,17 @@ NutanixMachine (read only)
         |
         +-- no --> maybe mark recovered; done
         |
-        +-- yes --> resolve parent --> MergeFrom patch of annotation JSON
+        +-- yes --> resolve parent --> fit to the size budget --> MergeFrom patch
 ```
+
+The patch is skipped when the JSON already matches the parent, and when fitting
+would have to erase the last record already stored there. A fallback copy on
+another parent is removed only after a fresh read shows that the resolved
+parent still has that machine UID.
 
 ## Why an annotation on the parent
 
-The durable parent already outlives MHC remediations. Storing a small JSON
+The durable parent already outlives MHC remediations. Storing a bounded JSON
 history there keeps the failure next to the object operators already inspect
 when a MachineDeployment or control plane is unhealthy. No new API type is
 introduced. The history is removed when the parent itself is deleted, which
@@ -244,14 +255,16 @@ uses an in-memory tombstone keyed by namespaced name **and UID**:
    marks UIDs that are gone. The scan is not limited to the parent resolved for
    the machine being reconciled, so a Cluster copy written before the
    MachineDeployment existed is marked after a restart, when the in-memory
-   tombstone is gone. A later live observation of a UID clears `machineDeleted`
-   if the machine is still running.
-5. Once the record is written to the resolved parent, the same UID is removed
-   from the other durable parents. A Cluster fallback copy does not linger
-   after the MachineDeployment or KubeadmControlPlane appears.
-6. If the KubeadmControlPlane v1beta2 API is not served, that lookup is treated
-   like a missing object and the record is stored on the Cluster. A management
-   cluster whose control-plane CRD is v1beta1-only can still keep the error.
+   tombstone is gone. The list response already carries the annotation, so the
+   controller GETs a parent only when that annotation shows a UID that would
+   change. A later live observation of a UID clears `machineDeleted` if the
+   machine is still running.
+5. After a successful upsert, the same UID is removed from the other durable
+   parents only when a fresh read of the resolved parent still contains it.
+   Upsert reports success even when the size budget drops the new record. In
+   that case the Cluster fallback copy is the only remaining copy and is left
+   in place. When the resolved parent does keep the UID, the fallback copy does
+   not linger after the MachineDeployment or KubeadmControlPlane appears.
 
 No finalizer is added. MHC can delete the Machine even if this controller is
 down. If a reconcile already wrote the annotation during the failure window, the
@@ -306,8 +319,10 @@ It does not need write permission on NutanixMachine or Machine.
   optimistic `resourceVersion` check, so two machines writing the same parent
   retry instead of replacing each other's records.
 - Annotation size is bounded by truncating messages and by dropping records
-  until the JSON is at most 192 KiB. A pool of machines that fail together
-  cannot make the parent annotation unwritable.
+  down to 192 KiB, less the parent's other annotations. A pool of machines that
+  fail together cannot make the parent annotation unwritable. The last record
+  already stored is kept when dropping it is what would make the document fit,
+  so a later tighter budget does not erase a failure that was already saved.
 
 ## Operational use
 
@@ -334,18 +349,25 @@ Typical MHC scenario:
 
 - Unit tests cover message classification for each controller failure phrase,
   condition-only and annotation-only failures, in-flight create removal,
-  truncation, recovery, MHC-style deletion, control-plane and Cluster parents,
-  missing parent retry, Cluster fallback when the labeled MachineDeployment is
-  gone, two machines on one deployment, name reuse (including a healthy
-  replacement that must not drop the prior UID), tombstone retained across a
-  failed parent patch, DeleteStateUnknown stubs, namespace isolation, corrupt
-  annotation replacement, pruning, and assertions that NutanixMachine / Machine
-  / parent spec and status are not written.
+  truncation (including the suffix inside the limit, and condition messages),
+  recovery, MHC-style deletion, control-plane and Cluster parents, a missing
+  KubeadmControlPlane v1beta2 API falling back to Cluster, missing parent
+  retry, Cluster fallback when the labeled MachineDeployment is gone, removal
+  of that Cluster copy once the MachineDeployment stores the UID, keeping the
+  Cluster copy when the MachineDeployment budget drops the record, keeping a
+  stored record that no longer fits, two machines on one deployment, name reuse
+  (including a healthy replacement that must not drop the prior UID), tombstone
+  retained across a failed parent patch, DeleteStateUnknown stubs, namespace
+  isolation, a restart sweep that marks a Cluster copy deleted, corrupt
+  annotation replacement, the 10-deleted-record cap, the 192 KiB budget, and
+  assertions that NutanixMachine / Machine / parent spec and status are not
+  written.
 - E2E (`test/e2e/failure_propagation_test.go`, label `failure-propagation`)
-  creates a cluster with a nonexistent image, waits for the existing
-  NutanixMachine CreateError, asserts the parent annotation, waits for MHC to
-  delete the machine (spec shortens `nodeStartupTimeout` to 1m; the default
-  template stays 10m), and asserts the annotation still holds the image error.
+  creates a cluster with a nonexistent image, waits for the worker
+  NutanixMachine CreateError, asserts the record is on that worker
+  MachineDeployment and not on the Cluster, waits for MHC to delete the machine
+  (spec shortens `nodeStartupTimeout` to 1m; the default template stays 10m),
+  and asserts the MachineDeployment annotation still holds the image error.
 
 ```shell
 LABEL_FILTERS='failure-propagation' make test-e2e-cilium
@@ -353,10 +375,13 @@ LABEL_FILTERS='failure-propagation' make test-e2e-cilium
 
 ## Open questions for review
 
-1. Is a cap of 10 deleted records per parent the right default for support and
-   Pulse/ops use?
-2. Should Cluster always receive a copy as well as MachineDeployment /
-   KubeadmControlPlane, or is the single-parent rule enough?
+1. Is a cap of 10 deleted records, together with the 192 KiB budget, the right
+   default for support and Pulse/ops use? A pool that fails together keeps only
+   the records that fit, and the last record already stored is not erased to
+   satisfy the budget.
+2. The implementation keeps a single parent. Cluster receives a copy only as a
+   fallback, and that copy is removed once the resolved parent contains the
+   UID. Should Cluster always receive a copy as well?
 3. Is JSON in an annotation acceptable for support tooling, or should a later
    iteration expose a typed status / printer without changing the storage model?
 4. Are there control-plane providers other than KubeadmControlPlane that CAPX
