@@ -340,6 +340,7 @@ func TestGetGPU(t *testing.T) {
 
 		_, err := GetGPU(ctx, mockClientWrapper.Client, peUUID, gpu, "7.6")
 		assert.Error(t, err)
+		assert.True(t, IsTerminalError(err))
 		assert.Contains(t, err.Error(), `more than one GPU profile found with name="dup"`)
 	})
 

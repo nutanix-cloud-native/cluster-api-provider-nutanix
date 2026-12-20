@@ -133,8 +133,8 @@ func getGPUFromProfile(ctx context.Context, client *v4Converged.Client, peUUID s
 		return nil, &terminalError{message: fmt.Sprintf(
 			"no GPU profile found with %s in Prism Element cluster with UUID %s", profile.DisplayString(), peUUID)}
 	case total > 1:
-		return nil, fmt.Errorf(
-			"more than one GPU profile found with %s in Prism Element cluster with UUID %s", profile.DisplayString(), peUUID)
+		return nil, NewTerminalError(fmt.Sprintf(
+			"more than one GPU profile found with %s in Prism Element cluster with UUID %s", profile.DisplayString(), peUUID))
 	}
 
 	vmGpu := vmmconfig.NewGpu()

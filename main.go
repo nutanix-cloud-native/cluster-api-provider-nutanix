@@ -32,6 +32,7 @@ import (
 	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
 	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/controllers"
 	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/feature"
+	capxmetrics "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/metrics"
 	"github.com/spf13/pflag"
 	"go.uber.org/zap/zapcore"
 	"golang.org/x/time/rate"
@@ -474,6 +475,9 @@ func setupNutanixVirtualHADomainController(ctx context.Context, mgr manager.Mana
 }
 
 func runManager(ctx context.Context, mgr manager.Manager, config *managerConfig) error {
+	if err := capxmetrics.RegisterMachinesCollector(mgr.GetClient()); err != nil {
+		return fmt.Errorf("unable to register infrastructure machine metrics: %w", err)
+	}
 	secretInformer, configMapInformer, err := createInformers(ctx, mgr)
 	if err != nil {
 		return fmt.Errorf("unable to create informers: %w", err)

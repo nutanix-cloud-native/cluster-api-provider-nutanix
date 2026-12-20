@@ -219,6 +219,35 @@ func (mr *MockVMsMockRecorder[VM, NIC, VMDisk]) DeleteNIC(ctx, vmUUID, nicUUID a
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteNIC", reflect.TypeOf((*MockVMs[VM, NIC, VMDisk])(nil).DeleteNIC), ctx, vmUUID, nicUUID)
 }
 
+// EjectCdRom mocks base method.
+func (m *MockVMs[VM, NIC, VMDisk]) EjectCdRom(ctx context.Context, uuid, cdRomUUID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EjectCdRom", ctx, uuid, cdRomUUID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// EjectCdRom indicates an expected call of EjectCdRom.
+func (mr *MockVMsMockRecorder[VM, NIC, VMDisk]) EjectCdRom(ctx, uuid, cdRomUUID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EjectCdRom", reflect.TypeOf((*MockVMs[VM, NIC, VMDisk])(nil).EjectCdRom), ctx, uuid, cdRomUUID)
+}
+
+// EjectCdRomAsync mocks base method.
+func (m *MockVMs[VM, NIC, VMDisk]) EjectCdRomAsync(ctx context.Context, uuid, cdRomUUID string) (converged.Operation[converged.NoEntity], error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EjectCdRomAsync", ctx, uuid, cdRomUUID)
+	ret0, _ := ret[0].(converged.Operation[converged.NoEntity])
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// EjectCdRomAsync indicates an expected call of EjectCdRomAsync.
+func (mr *MockVMsMockRecorder[VM, NIC, VMDisk]) EjectCdRomAsync(ctx, uuid, cdRomUUID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EjectCdRomAsync", reflect.TypeOf((*MockVMs[VM, NIC, VMDisk])(nil).EjectCdRomAsync), ctx, uuid, cdRomUUID)
+}
+
 // GenerateConsoleToken mocks base method.
 func (m *MockVMs[VM, NIC, VMDisk]) GenerateConsoleToken(ctx context.Context, uuid string) (*converged.VMConsoleToken, error) {
 	m.ctrl.T.Helper()
