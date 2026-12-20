@@ -758,7 +758,7 @@ func (r *NutanixMachineFailureAnnotationReconciler) parentObject(ctx context.Con
 	cluster := &capiv1beta2.Cluster{}
 	err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: parents.ClusterName}, cluster)
 	if apierrors.IsNotFound(err) {
-		return nil, fmt.Errorf("Cluster %s/%s is not available yet", namespace, parents.ClusterName)
+		return nil, fmt.Errorf("cluster %s/%s is not available yet", namespace, parents.ClusterName)
 	}
 	if err != nil {
 		return nil, err

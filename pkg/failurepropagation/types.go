@@ -116,7 +116,6 @@ const (
 // FailureObjectRef identifies an object that may already have been deleted.
 
 type FailureObjectRef struct {
-
 	// name is the object name.
 
 	// +kubebuilder:validation:MinLength=1
@@ -149,7 +148,6 @@ type FailureObjectRef struct {
 // the NutanixMachine is gone.
 
 type FailureResourceRef struct {
-
 	// type is name or uuid when known.
 
 	// +optional
@@ -178,7 +176,6 @@ type FailureResourceRef struct {
 // FailureCategoryRef is a Prism category key/value copied from the machine spec.
 
 type FailureCategoryRef struct {
-
 	// key is the category key.
 
 	// +optional
@@ -195,7 +192,6 @@ type FailureCategoryRef struct {
 // FailureDiskRef is one data disk the machine was configured to attach.
 
 type FailureDiskRef struct {
-
 	// diskSize is the Quantity string from the machine spec.
 
 	// +optional
@@ -236,7 +232,6 @@ type FailureDiskRef struct {
 // FailureImageLookupRef is the image lookup the machine was configured with.
 
 type FailureImageLookupRef struct {
-
 	// format is the image name template.
 
 	// +optional
@@ -253,7 +248,6 @@ type FailureImageLookupRef struct {
 // FailureConditionSnapshot is a copy of one failure condition.
 
 type FailureConditionSnapshot struct {
-
 	// source is v1beta1 or v1beta2.
 
 	Source string `json:"source"`
@@ -288,7 +282,6 @@ type FailureConditionSnapshot struct {
 // FailureAddressSnapshot is one address copied from the machine status.
 
 type FailureAddressSnapshot struct {
-
 	// type is the address type.
 
 	Type string `json:"type"`
@@ -303,7 +296,6 @@ type FailureAddressSnapshot struct {
 // NutanixMachine so it remains after that object is deleted.
 
 type MachineResourceContext struct {
-
 	// providerID is spec.providerID.
 
 	// +optional
@@ -440,7 +432,6 @@ type MachineResourceContext struct {
 // The failure controller writes spec. Users do not author these objects.
 
 type NutanixMachineFailureSpec struct {
-
 	// clusterName is the Cluster that owns the machine.
 
 	// +optional
@@ -485,7 +476,6 @@ type NutanixMachineFailureSpec struct {
 // NutanixMachineFailureStatus is the preserved failure.
 
 type NutanixMachineFailureStatus struct {
-
 	// failureReason is the best known reason. See failureReasonSource.
 
 	// +optional

@@ -385,23 +385,55 @@ func resourceContext(nm *infrav1.NutanixMachine) MachineResourceContext {
 	if !nm.Spec.MemorySize.IsZero() {
 		ctx.MemorySize = nm.Spec.MemorySize.String()
 	}
-	if nm.Spec.ImageLookup != nil {
-		ctx.ImageLookup = &FailureImageLookupRef{BaseOS: nm.Spec.ImageLookup.BaseOS}
-		if nm.Spec.ImageLookup.Format != nil {
-			ctx.ImageLookup.Format = *nm.Spec.ImageLookup.Format
-		}
+	ctx.ImageLookup = imageLookupRef(nm)
+	ctx.Subnets = subnetRefs(nm)
+	ctx.AdditionalCategories = categoryRefs(nm)
+	ctx.DataDisks = dataDiskRefs(nm)
+	ctx.GPUs = gpuRefs(nm)
+	ctx.Addresses = addressSnapshots(nm)
+	return ctx
+}
+
+func imageLookupRef(nm *infrav1.NutanixMachine) *FailureImageLookupRef {
+	if nm.Spec.ImageLookup == nil {
+		return nil
 	}
+	ref := &FailureImageLookupRef{BaseOS: nm.Spec.ImageLookup.BaseOS}
+	if nm.Spec.ImageLookup.Format != nil {
+		ref.Format = *nm.Spec.ImageLookup.Format
+	}
+	return ref
+}
+
+func subnetRefs(nm *infrav1.NutanixMachine) []FailureResourceRef {
+	var refs []FailureResourceRef
 	for i := range nm.Spec.Subnets {
 		if ref := resourceRef(nm.Spec.Subnets[i]); ref != nil {
-			ctx.Subnets = append(ctx.Subnets, *ref)
+			refs = append(refs, *ref)
 		}
 	}
+	return refs
+}
+
+func categoryRefs(nm *infrav1.NutanixMachine) []FailureCategoryRef {
+	if len(nm.Spec.AdditionalCategories) == 0 {
+		return nil
+	}
+	refs := make([]FailureCategoryRef, 0, len(nm.Spec.AdditionalCategories))
 	for i := range nm.Spec.AdditionalCategories {
-		ctx.AdditionalCategories = append(ctx.AdditionalCategories, FailureCategoryRef{
+		refs = append(refs, FailureCategoryRef{
 			Key:   nm.Spec.AdditionalCategories[i].Key,
 			Value: nm.Spec.AdditionalCategories[i].Value,
 		})
 	}
+	return refs
+}
+
+func dataDiskRefs(nm *infrav1.NutanixMachine) []FailureDiskRef {
+	if len(nm.Spec.DataDisks) == 0 {
+		return nil
+	}
+	refs := make([]FailureDiskRef, 0, len(nm.Spec.DataDisks))
 	for i := range nm.Spec.DataDisks {
 		disk := nm.Spec.DataDisks[i]
 		ref := FailureDiskRef{DiskSize: disk.DiskSize.String()}
@@ -414,8 +446,16 @@ func resourceContext(nm *infrav1.NutanixMachine) MachineResourceContext {
 			ref.StorageContainer = resourceRefPtr(disk.StorageConfig.StorageContainer)
 		}
 		ref.DataSource = resourceRefPtr(disk.DataSource)
-		ctx.DataDisks = append(ctx.DataDisks, ref)
+		refs = append(refs, ref)
 	}
+	return refs
+}
+
+func gpuRefs(nm *infrav1.NutanixMachine) []FailureResourceRef {
+	if len(nm.Spec.GPUs) == 0 {
+		return nil
+	}
+	refs := make([]FailureResourceRef, 0, len(nm.Spec.GPUs))
 	for i := range nm.Spec.GPUs {
 		gpu := nm.Spec.GPUs[i]
 		ref := FailureResourceRef{Type: string(gpu.Type), DeviceID: gpu.DeviceID}
@@ -432,15 +472,23 @@ func resourceContext(nm *infrav1.NutanixMachine) MachineResourceContext {
 				}
 			}
 		}
-		ctx.GPUs = append(ctx.GPUs, ref)
+		refs = append(refs, ref)
 	}
+	return refs
+}
+
+func addressSnapshots(nm *infrav1.NutanixMachine) []FailureAddressSnapshot {
+	if len(nm.Status.Addresses) == 0 {
+		return nil
+	}
+	snapshots := make([]FailureAddressSnapshot, 0, len(nm.Status.Addresses))
 	for i := range nm.Status.Addresses {
-		ctx.Addresses = append(ctx.Addresses, FailureAddressSnapshot{
+		snapshots = append(snapshots, FailureAddressSnapshot{
 			Type:    string(nm.Status.Addresses[i].Type),
 			Address: nm.Status.Addresses[i].Address,
 		})
 	}
-	return ctx
+	return snapshots
 }
 
 func resourceRefPtr(in *infrav1.NutanixResourceIdentifier) *FailureResourceRef {
