@@ -198,6 +198,9 @@ func (r *NutanixMachineFailureAnnotationReconciler) Reconcile(ctx context.Contex
 	if err := r.flushOtherUIDs(ctx, nm); err != nil {
 		return reconcile.Result{}, err
 	}
+	if err := r.sweepParent(ctx, nm); err != nil {
+		return reconcile.Result{}, err
+	}
 	return r.reconcileLive(ctx, nm)
 }
 
@@ -226,7 +229,10 @@ func (r *NutanixMachineFailureAnnotationReconciler) flushOtherUIDs(ctx context.C
 			continue
 		}
 		if tomb.UID == "" {
-			if err := r.markOtherUIDsOnParents(ctx, live); err != nil {
+			// A name-only delete event has no UID. Mark every other UID of this
+			// name on every durable parent, so a record left on Cluster is not
+			// skipped when the replacement now resolves to a MachineDeployment.
+			if err := r.markOtherUIDsOnNamespaceParents(ctx, live); err != nil {
 				return err
 			}
 			r.tombstones.forget(key, "")
@@ -238,18 +244,6 @@ func (r *NutanixMachineFailureAnnotationReconciler) flushOtherUIDs(ctx context.C
 		r.tombstones.forget(key, tomb.UID)
 	}
 	return nil
-}
-
-func (r *NutanixMachineFailureAnnotationReconciler) markOtherUIDsOnParents(ctx context.Context, live *infrav1.NutanixMachine) error {
-	parents := r.resolveParents(ctx, live)
-	parent, err := r.parentObject(ctx, live.Namespace, parents)
-	if err != nil {
-		return err
-	}
-	if parent == nil {
-		return r.markOtherUIDsOnNamespaceParents(ctx, live)
-	}
-	return r.markOtherUIDsOnParent(ctx, parent, live.Name, live.UID)
 }
 
 func (r *NutanixMachineFailureAnnotationReconciler) markOtherUIDsOnParent(ctx context.Context, parent client.Object, name string, uid types.UID) error {
@@ -306,10 +300,126 @@ func (r *NutanixMachineFailureAnnotationReconciler) markOtherUIDsOnNamespacePare
 func (r *NutanixMachineFailureAnnotationReconciler) persistDeleted(ctx context.Context, nm *infrav1.NutanixMachine) error {
 	obs := failurepropagation.Observe(nm, true)
 	if obs.Record {
-		return r.apply(ctx, nm, obs)
+		if err := r.apply(ctx, nm, obs); err != nil {
+			return err
+		}
+	}
+	if nm.UID != "" {
+		// Mark this UID only. markName would also flag a live replacement that
+		// reused the name and already has its own record.
+		return r.markUIDDeletedOnNamespaceParents(ctx, nm)
 	}
 	_, err := r.markNameDeleted(ctx, nm)
 	return err
+}
+
+// sweepParent marks annotation records whose NutanixMachine UID is no longer
+// present. Tombstones are in-memory, so a leader change would otherwise leave
+// machineDeleted false for the rest of the parent's life. A live observation
+// clears the bit again if the UID is still running.
+func (r *NutanixMachineFailureAnnotationReconciler) sweepParent(ctx context.Context, nm *infrav1.NutanixMachine) error {
+	parents := r.resolveParents(ctx, nm)
+	parent, err := r.parentObject(ctx, nm.Namespace, parents)
+	if err != nil || parent == nil {
+		return err
+	}
+	live, err := r.liveUIDs(ctx, nm.Namespace)
+	if err != nil {
+		return err
+	}
+	key := client.ObjectKeyFromObject(parent)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current, err := r.freshParent(ctx, parent, key)
+		if err != nil {
+			return err
+		}
+		doc := decodeFailureDocument(current)
+		if !markAbsentUIDs(doc.Records, live) {
+			return nil
+		}
+		doc.Records = pruneFailureRecords(doc.Records)
+		return r.writeDocument(ctx, current, doc)
+	})
+}
+
+func (r *NutanixMachineFailureAnnotationReconciler) liveUIDs(ctx context.Context, namespace string) (map[types.UID]struct{}, error) {
+	list := &infrav1.NutanixMachineList{}
+	if err := r.List(ctx, list, client.InNamespace(namespace)); err != nil {
+		return nil, err
+	}
+	live := make(map[types.UID]struct{}, len(list.Items))
+	for i := range list.Items {
+		if !list.Items[i].DeletionTimestamp.IsZero() {
+			continue
+		}
+		live[list.Items[i].UID] = struct{}{}
+	}
+	return live, nil
+}
+
+func (r *NutanixMachineFailureAnnotationReconciler) markUIDDeletedOnNamespaceParents(ctx context.Context, nm *infrav1.NutanixMachine) error {
+	mdList := &capiv1beta2.MachineDeploymentList{}
+	if err := r.List(ctx, mdList, client.InNamespace(nm.Namespace)); err != nil {
+		return err
+	}
+	for i := range mdList.Items {
+		if err := r.markUIDDeletedOnParent(ctx, &mdList.Items[i], nm.UID); err != nil {
+			return err
+		}
+	}
+	clusterList := &capiv1beta2.ClusterList{}
+	if err := r.List(ctx, clusterList, client.InNamespace(nm.Namespace)); err != nil {
+		return err
+	}
+	for i := range clusterList.Items {
+		if err := r.markUIDDeletedOnParent(ctx, &clusterList.Items[i], nm.UID); err != nil {
+			return err
+		}
+	}
+	kcpList := &unstructured.UnstructuredList{}
+	kcpList.SetAPIVersion(kubeadmControlPlaneGroup + "/" + kubeadmControlPlaneVersion)
+	kcpList.SetKind(kubeadmControlPlaneKind + "List")
+	if err := r.List(ctx, kcpList, client.InNamespace(nm.Namespace)); err != nil {
+		if missingAPIError(err) {
+			return nil
+		}
+		return err
+	}
+	for i := range kcpList.Items {
+		if err := r.markUIDDeletedOnParent(ctx, &kcpList.Items[i], nm.UID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *NutanixMachineFailureAnnotationReconciler) markUIDDeletedOnParent(ctx context.Context, parent client.Object, uid types.UID) error {
+	if !recordsHaveUID(decodeFailureDocument(parent), uid) {
+		return nil
+	}
+	key := client.ObjectKeyFromObject(parent)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current, err := r.freshParent(ctx, parent, key)
+		if err != nil {
+			return err
+		}
+		doc := decodeFailureDocument(current)
+		if !markUID(doc.Records, uid, func(status *failurepropagation.NutanixMachineFailureStatus) bool {
+			if status.MachineDeleted {
+				return false
+			}
+			now := metav1.Now()
+			status.MachineDeleted = true
+			status.MachineDeletedTime = &now
+			if !status.Recovered && (status.FailureReason != "" || status.FailureMessage != "") {
+				status.FailurePresentAtDeletion = true
+			}
+			return true
+		}) {
+			return nil
+		}
+		return r.writeDocument(ctx, current, doc)
+	})
 }
 
 func (r *NutanixMachineFailureAnnotationReconciler) reconcileLive(ctx context.Context, nm *infrav1.NutanixMachine) (reconcile.Result, error) {
@@ -359,7 +469,11 @@ func (r *NutanixMachineFailureAnnotationReconciler) upsert(ctx context.Context, 
 		}
 		doc := decodeFailureDocument(current)
 		doc.Records = upsertFailureRecord(doc.Records, record, metav1.Now())
-		markOtherUIDs(doc.Records, record.Spec.NutanixMachineRef.Name, record.Spec.NutanixMachineRef.UID)
+		// A deleted observation must not flag other UIDs. The live replacement
+		// can already have a record, and this write would mark that one deleted.
+		if !record.Status.MachineDeleted {
+			markOtherUIDs(doc.Records, record.Spec.NutanixMachineRef.Name, record.Spec.NutanixMachineRef.UID)
+		}
 		doc.Records = pruneFailureRecords(doc.Records)
 		return r.writeDocument(ctx, current, doc)
 	})
@@ -494,7 +608,9 @@ func (r *NutanixMachineFailureAnnotationReconciler) writeDocument(ctx context.Co
 	}
 	annotations[failurepropagation.AnnotationKey] = string(raw)
 	parent.SetAnnotations(annotations)
-	if err := r.Patch(ctx, parent, client.MergeFrom(base)); err != nil {
+	// MergeFrom omits resourceVersion, so two machines patching the same parent
+	// would each replace the whole annotation and drop the other's record.
+	if err := r.Patch(ctx, parent, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("patch failure annotation on %s %s: %w", parent.GetObjectKind().GroupVersionKind().Kind, client.ObjectKeyFromObject(parent), err)
 	}
 	ctrl.LoggerFrom(ctx).Info("preserved NutanixMachine failure on parent",
@@ -720,15 +836,21 @@ func mergeAnnotationStatus(previous, observed failurepropagation.NutanixMachineF
 	}
 	merged.Recovered = false
 	merged.RecoveredTime = nil
-	if previous.MachineDeleted || observed.MachineDeleted {
+	if observed.MachineDeleted {
 		merged.MachineDeleted = true
 		if previous.MachineDeletedTime != nil {
 			merged.MachineDeletedTime = previous.MachineDeletedTime
 		} else {
 			merged.MachineDeletedTime = &now
 		}
+		merged.FailurePresentAtDeletion = previous.FailurePresentAtDeletion || observed.FailurePresentAtDeletion
+	} else {
+		// The UID is live. A tombstone write may have flagged it while a
+		// replacement record already existed; the next live observation clears that.
+		merged.MachineDeleted = false
+		merged.MachineDeletedTime = nil
+		merged.FailurePresentAtDeletion = false
 	}
-	merged.FailurePresentAtDeletion = previous.FailurePresentAtDeletion || observed.FailurePresentAtDeletion
 	return merged, !equality.Semantic.DeepEqual(previous, merged)
 }
 
@@ -844,6 +966,36 @@ func annotationLabel(nm *infrav1.NutanixMachine, key string) string {
 		return ""
 	}
 	return nm.Labels[key]
+}
+
+func markAbsentUIDs(records []failurepropagation.FailureRecord, live map[types.UID]struct{}) bool {
+	now := metav1.Now()
+	changed := false
+	for i := range records {
+		uid := records[i].Spec.NutanixMachineRef.UID
+		if uid == "" || records[i].Status.MachineDeleted {
+			continue
+		}
+		if _, ok := live[uid]; ok {
+			continue
+		}
+		records[i].Status.MachineDeleted = true
+		records[i].Status.MachineDeletedTime = &now
+		if !records[i].Status.Recovered && (records[i].Status.FailureReason != "" || records[i].Status.FailureMessage != "") {
+			records[i].Status.FailurePresentAtDeletion = true
+		}
+		changed = true
+	}
+	return changed
+}
+
+func recordsHaveUID(doc failurepropagation.FailureDocument, uid types.UID) bool {
+	for i := range doc.Records {
+		if doc.Records[i].Spec.NutanixMachineRef.UID == uid {
+			return true
+		}
+	}
+	return false
 }
 
 func recordsHaveName(doc failurepropagation.FailureDocument, name string) bool {

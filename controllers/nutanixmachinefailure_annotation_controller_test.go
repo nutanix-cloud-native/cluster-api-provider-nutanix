@@ -415,6 +415,139 @@ func TestAnnotationReconcileSparseTombstoneWithHealthyReplacement(t *testing.T) 
 	assert.Empty(t, r.tombstones.pending(requestFor(nm).NamespacedName))
 }
 
+func TestAnnotationReconcileLateTombstoneDoesNotMarkTheLiveUIDDeleted(t *testing.T) {
+	t.Parallel()
+	nm, _, _, md, _ := workerGraph("worker-1", "uid-1", `failed to get system disk image "old": not found`)
+	r := newAnnotationReconciler(t, nm, md)
+	_, err := r.Reconcile(context.Background(), requestFor(nm))
+	require.NoError(t, err)
+	require.NoError(t, r.Delete(context.Background(), nm))
+
+	replacement := failingAnnotationMachine("worker-1", "uid-2", `failed to get system disk image "new": not found`)
+	replacement.Labels = map[string]string{capiv1beta2.MachineDeploymentNameLabel: md.Name}
+	require.NoError(t, r.Create(context.Background(), replacement))
+	_, err = r.Reconcile(context.Background(), requestFor(replacement))
+	require.NoError(t, err)
+
+	// The delete event arrives after the replacement record has been written.
+	r.tombstones.store(nm)
+	_, err = r.Reconcile(context.Background(), requestFor(replacement))
+	require.NoError(t, err)
+
+	records := annotationRecords(t, r, md)
+	require.Len(t, records, 2)
+	for _, record := range records {
+		switch record.Spec.NutanixMachineRef.UID {
+		case "uid-1":
+			assert.True(t, record.Status.MachineDeleted)
+			assert.True(t, record.Status.FailurePresentAtDeletion)
+		case "uid-2":
+			assert.False(t, record.Status.MachineDeleted)
+			assert.False(t, record.Status.FailurePresentAtDeletion)
+			assert.Contains(t, record.Status.FailureMessage, "new")
+		default:
+			t.Fatalf("unexpected uid %s", record.Spec.NutanixMachineRef.UID)
+		}
+	}
+}
+
+func TestAnnotationReconcileLiveObservationClearsStaleMachineDeleted(t *testing.T) {
+	t.Parallel()
+	nm, _, _, md, _ := workerGraph("worker-1", "uid-1", `failed to get system disk image "old": not found`)
+	r := newAnnotationReconciler(t, nm, md)
+	_, err := r.Reconcile(context.Background(), requestFor(nm))
+	require.NoError(t, err)
+
+	records := annotationRecords(t, r, md)
+	require.Len(t, records, 1)
+	records[0].Status.MachineDeleted = true
+	records[0].Status.FailurePresentAtDeletion = true
+	raw, err := json.Marshal(failurepropagation.FailureDocument{Records: records})
+	require.NoError(t, err)
+	current := getDeployment(t, r, md)
+	current.Annotations[failurepropagation.AnnotationKey] = string(raw)
+	require.NoError(t, r.Update(context.Background(), current))
+
+	_, err = r.Reconcile(context.Background(), requestFor(nm))
+	require.NoError(t, err)
+	got := annotationRecords(t, r, md)[0]
+	assert.False(t, got.Status.MachineDeleted)
+	assert.False(t, got.Status.FailurePresentAtDeletion)
+	assert.Nil(t, got.Status.MachineDeletedTime)
+}
+
+func TestAnnotationReconcileSweepMarksUIDGoneAfterRestart(t *testing.T) {
+	t.Parallel()
+	first, _, _, md, _ := workerGraph("worker-1", "uid-1", `failed to get system disk image "old": not found`)
+	second := failingAnnotationMachine("worker-2", "uid-2", `failed to get system disk image "new": not found`)
+	second.Labels = map[string]string{capiv1beta2.MachineDeploymentNameLabel: md.Name}
+	r := newAnnotationReconciler(t, first, second, md)
+	_, err := r.Reconcile(context.Background(), requestFor(first))
+	require.NoError(t, err)
+	_, err = r.Reconcile(context.Background(), requestFor(second))
+	require.NoError(t, err)
+	require.NoError(t, r.Delete(context.Background(), first))
+
+	_, err = r.Reconcile(context.Background(), requestFor(second))
+	require.NoError(t, err)
+	records := annotationRecords(t, r, md)
+	require.Len(t, records, 2)
+	for _, record := range records {
+		if record.Spec.NutanixMachineRef.UID == "uid-1" {
+			assert.True(t, record.Status.MachineDeleted)
+			assert.True(t, record.Status.FailurePresentAtDeletion)
+		}
+		if record.Spec.NutanixMachineRef.UID == "uid-2" {
+			assert.False(t, record.Status.MachineDeleted)
+		}
+	}
+}
+
+func TestAnnotationReconcileSparseTombstoneMarksClusterCopy(t *testing.T) {
+	t.Parallel()
+	nm := failingAnnotationMachine("worker-1", "uid-1", `failed to get system disk image "old": not found`)
+	nm.Labels = map[string]string{
+		capiv1beta2.ClusterNameLabel:           "prod",
+		capiv1beta2.MachineDeploymentNameLabel: "failprop-md",
+	}
+	cluster := &capiv1beta2.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "ns", UID: "cluster-uid"}}
+	r := newAnnotationReconciler(t, nm, cluster)
+	_, err := r.Reconcile(context.Background(), requestFor(nm))
+	require.NoError(t, err)
+	require.Len(t, annotationRecords(t, r, cluster), 1)
+	require.NoError(t, r.Delete(context.Background(), nm))
+
+	md := workerDeployment("failprop-md", "md-uid")
+	require.NoError(t, r.Create(context.Background(), md))
+	replacement := annotationMachine("worker-1", "uid-2")
+	replacement.Labels = map[string]string{
+		capiv1beta2.ClusterNameLabel:           "prod",
+		capiv1beta2.MachineDeploymentNameLabel: md.Name,
+	}
+	replacement.Status.Ready = true
+	require.NoError(t, r.Create(context.Background(), replacement))
+	r.tombstones.store(&infrav1.NutanixMachine{ObjectMeta: metav1.ObjectMeta{Name: nm.Name, Namespace: nm.Namespace}})
+
+	_, err = r.Reconcile(context.Background(), requestFor(replacement))
+	require.NoError(t, err)
+	got := annotationRecords(t, r, cluster)
+	require.Len(t, got, 1)
+	assert.Equal(t, types.UID("uid-1"), got[0].Spec.NutanixMachineRef.UID)
+	assert.True(t, got[0].Status.MachineDeleted)
+	assert.Empty(t, annotationRecords(t, r, md))
+}
+
+func TestAnnotationReconcilePatchCarriesResourceVersion(t *testing.T) {
+	t.Parallel()
+	nm, _, _, md, _ := workerGraph("worker-1", "uid-1", `failed to get system disk image "old": not found`)
+	r := newAnnotationReconciler(t, nm, md)
+	capture := &capturePatchClient{Client: r.Client}
+	r.Client = capture
+	_, err := r.Reconcile(context.Background(), requestFor(nm))
+	require.NoError(t, err)
+	assert.Contains(t, string(capture.data), `"resourceVersion"`)
+}
+
 func TestAnnotationReconcileDeleteStateUnknownMarksExistingRecord(t *testing.T) {
 	t.Parallel()
 	nm, _, _, md, _ := workerGraph("worker-1", "uid-1", `failed to get system disk image "missing-image": not found`)
@@ -714,6 +847,20 @@ func (q *annotationRecordingQueue) NumRequeues(reconcile.Request) int {
 	return 0
 }
 func (q *annotationRecordingQueue) AddWithOpts(reconcile.Request, ...interface{}) {}
+
+type capturePatchClient struct {
+	client.Client
+	data []byte
+}
+
+func (c *capturePatchClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	data, err := patch.Data(obj)
+	if err != nil {
+		return err
+	}
+	c.data = data
+	return c.Client.Patch(ctx, obj, patch, opts...)
+}
 
 type failPatchClient struct {
 	client.Client

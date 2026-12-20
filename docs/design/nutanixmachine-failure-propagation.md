@@ -227,12 +227,15 @@ uses an in-memory tombstone keyed by namespaced name **and UID**:
    still present.
 3. If a replacement NutanixMachine appears under the same name, live reconcile
    flushes tombstones whose UID does not match the live object, then processes
-   the live object. A healthy replacement therefore still marks the previous
-   UID `machineDeleted`. A name-only `DeleteStateUnknown` stub is applied as
-   "mark other UIDs for this name deleted" so it cannot mark the live object
-   deleted.
-4. Mark matching entries `machineDeleted` / `failurePresentAtDeletion` as
-   appropriate.
+   the live object. A deleted observation updates that UID only. It does not
+   mark other UIDs, so a live replacement record cannot be flagged deleted.
+   A name-only `DeleteStateUnknown` stub marks other UIDs of that name on every
+   durable parent in the namespace, including a Cluster record written before
+   the MachineDeployment existed.
+4. Every live reconcile also compares the resolved parent's records with the
+   NutanixMachines still in the namespace and marks UIDs that are gone. That
+   covers a process restart, which drops the in-memory tombstone. A later live
+   observation of a UID clears `machineDeleted` if the machine is still running.
 
 No finalizer is added. MHC can delete the Machine even if this controller is
 down. If a reconcile already wrote the annotation during the failure window, the
@@ -272,8 +275,9 @@ It does not need write permission on NutanixMachine or Machine.
   existing annotations used by the machine controller.
 - **No change** to Machine status.
 - **No finalizer** on NutanixMachine.
-- Parent objects are patched with `client.MergeFrom` and conflict retries so
-  concurrent CAPI updates are handled.
+- Parent objects are patched with `client.MergeFromWithOptions` and an
+  optimistic `resourceVersion` check, so two machines writing the same parent
+  retry instead of replacing each other's records.
 - Annotation size is bounded by the record cap and message truncation. Kubernetes
   annotation values are limited to about 256 KB; 10 records with truncated
   messages stay well under that limit for expected content.
