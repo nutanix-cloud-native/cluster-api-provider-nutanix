@@ -465,6 +465,49 @@ func TestAnnotationSweepDoesNotMarkAMachineTheCacheListMissed(t *testing.T) {
 	assert.False(t, records[0].Status.MachineDeleted)
 }
 
+func TestAnnotationReconcileRemovesClusterCopyWhenTheListLags(t *testing.T) {
+	t.Parallel()
+	nm, _, _, md, cluster := workerGraph("worker-1", "uid-1", `failed to get system disk image "missing-image": not found`)
+	cluster.Annotations = map[string]string{
+		failurepropagation.AnnotationKey: mustAnnotationDocument(t, failurepropagation.FailureRecord{
+			Spec: failurepropagation.NutanixMachineFailureSpec{
+				NutanixMachineRef: failurepropagation.FailureObjectRef{Name: "worker-1", UID: "uid-1"},
+			},
+			Status: failurepropagation.NutanixMachineFailureStatus{
+				FailureReason:  "CreateError",
+				FailureMessage: `failed to get system disk image "missing-image": not found`,
+			},
+		}),
+	}
+	r := newAnnotationReconciler(t, nm, md, cluster)
+	r.Client = staleListClient{Client: r.Client}
+
+	_, err := r.Reconcile(context.Background(), requestFor(nm))
+	require.NoError(t, err)
+	require.Len(t, annotationRecords(t, r, md), 1)
+	assert.Empty(t, annotationRecords(t, r, cluster))
+}
+
+type staleListClient struct {
+	client.Client
+}
+
+func (c staleListClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if err := c.Client.List(ctx, list, opts...); err != nil {
+		return err
+	}
+	clusters, ok := list.(*capiv1beta2.ClusterList)
+	if !ok {
+		return nil
+	}
+	for i := range clusters.Items {
+		annotations := clusters.Items[i].GetAnnotations()
+		delete(annotations, failurepropagation.AnnotationKey)
+		clusters.Items[i].SetAnnotations(annotations)
+	}
+	return nil
+}
+
 func TestAnnotationReconcileRequeuesWhenParentCannotBeResolved(t *testing.T) {
 	t.Parallel()
 	nm := failingAnnotationMachine("worker-1", "uid-1", "failed to create VM worker-1: task failed")

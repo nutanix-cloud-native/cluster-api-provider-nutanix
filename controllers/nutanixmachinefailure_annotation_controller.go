@@ -361,15 +361,15 @@ func (r *NutanixMachineFailureAnnotationReconciler) dropUIDFromOtherParents(ctx 
 }
 
 func (r *NutanixMachineFailureAnnotationReconciler) removeUIDFromParent(ctx context.Context, parent client.Object, uid types.UID) error {
-	if parent.GetAnnotations()[failurepropagation.AnnotationKey] == "" {
-		return nil
-	}
-	if !recordsHaveUID(decodeFailureDocument(ctx, parent), uid) {
-		return nil
-	}
+	// The list copy can lag the watch. This cleanup often runs once, in the
+	// same reconcile that just stored the UID on the resolved parent, so a
+	// missing annotation here is not proof that the parent has no record.
 	key := client.ObjectKeyFromObject(parent)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current, err := r.freshParent(ctx, parent, key)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -498,12 +498,12 @@ func (r *NutanixMachineFailureAnnotationReconciler) markUIDDeletedOnNamespacePar
 }
 
 func (r *NutanixMachineFailureAnnotationReconciler) markUIDDeletedOnParent(ctx context.Context, parent client.Object, uid types.UID) error {
-	if !recordsHaveUID(decodeFailureDocument(ctx, parent), uid) {
-		return nil
-	}
 	key := client.ObjectKeyFromObject(parent)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current, err := r.freshParent(ctx, parent, key)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -605,11 +605,9 @@ func (r *NutanixMachineFailureAnnotationReconciler) upsert(ctx context.Context, 
 
 func (r *NutanixMachineFailureAnnotationReconciler) markRecovered(ctx context.Context, nm *infrav1.NutanixMachine) error {
 	// A Cluster copy written before the MachineDeployment existed is not the
-	// resolved parent. Mark every parent that still has this UID.
+	// resolved parent. Read every parent; the list can lag a copy written
+	// moments earlier.
 	return r.eachDurableParent(ctx, nm.Namespace, func(obj client.Object) error {
-		if !recordsHaveUID(decodeFailureDocument(ctx, obj), nm.UID) {
-			return nil
-		}
 		return r.markRecoveredOnParent(ctx, obj, nm.UID)
 	})
 }
@@ -618,6 +616,9 @@ func (r *NutanixMachineFailureAnnotationReconciler) markRecoveredOnParent(ctx co
 	key := client.ObjectKeyFromObject(parent)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current, err := r.freshParent(ctx, parent, key)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -676,10 +677,17 @@ func (r *NutanixMachineFailureAnnotationReconciler) markNameOnNamespaceParents(c
 }
 
 func (r *NutanixMachineFailureAnnotationReconciler) markNameIfPresent(ctx context.Context, obj client.Object, name string) (bool, error) {
-	if !recordsHaveName(decodeFailureDocument(ctx, obj), name) {
+	current, err := r.freshParent(ctx, obj, client.ObjectKeyFromObject(obj))
+	if apierrors.IsNotFound(err) {
 		return false, nil
 	}
-	return true, r.markNameOnParent(ctx, obj, name)
+	if err != nil {
+		return false, err
+	}
+	if !recordsHaveName(decodeFailureDocument(ctx, current), name) {
+		return false, nil
+	}
+	return true, r.markNameOnParent(ctx, current, name)
 }
 
 func (r *NutanixMachineFailureAnnotationReconciler) freshParent(ctx context.Context, sample client.Object, key types.NamespacedName) (client.Object, error) {

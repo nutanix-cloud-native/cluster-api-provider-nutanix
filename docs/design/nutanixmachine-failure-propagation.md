@@ -95,7 +95,8 @@ NutanixMachine (read only)
 The patch is skipped when the JSON already matches the parent, and when fitting
 would have to erase the last record already stored there. A fallback copy on
 another parent is removed only after a fresh read shows that the resolved
-parent still has that machine UID.
+parent still has that machine UID. That other parent is read again too: its
+list copy can lag the watch, and this cleanup often does not run a second time.
 
 ## Why an annotation on the parent
 
@@ -265,6 +266,8 @@ uses an in-memory tombstone keyed by namespaced name **and UID**:
    machine is still running.
 5. After a successful upsert, the same UID is removed from the other durable
    parents only when a fresh read of the resolved parent still contains it.
+   Each other parent is read fresh as well, because the list can lag a copy
+   written moments earlier and this removal may not run again.
    Upsert reports success even when the size budget drops the new record. In
    that case the Cluster fallback copy is the only remaining copy and is left
    in place. When the resolved parent does keep the UID, the fallback copy does
