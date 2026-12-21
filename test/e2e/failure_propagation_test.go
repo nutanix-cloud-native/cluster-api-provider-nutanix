@@ -200,62 +200,78 @@ func workerOnlyMissingImage(rendered, clusterName, missingImage string) (string,
 		if trimmed == "" {
 			continue
 		}
-		obj := map[string]interface{}{}
-		if err := yaml.Unmarshal([]byte(trimmed), &obj); err != nil || obj["kind"] == nil {
-			out = append(out, trimmed)
-			continue
+		rewritten, copied, changed, err := rewriteWorkerImageDoc(trimmed, sharedTemplate, workerTemplate, missingImage)
+		if err != nil {
+			return "", err
 		}
-		kind, _ := obj["kind"].(string)
-		meta, _ := obj["metadata"].(map[string]interface{})
-		name, _ := meta["name"].(string)
-		switch {
-		case kind == "NutanixMachineTemplate" && name == sharedTemplate:
-			raw, err := yaml.Marshal(obj)
-			if err != nil {
-				return "", err
-			}
-			clone := map[string]interface{}{}
-			if err := yaml.Unmarshal(raw, &clone); err != nil {
-				return "", err
-			}
-			cloneMeta, _ := clone["metadata"].(map[string]interface{})
-			if cloneMeta == nil {
-				return "", fmt.Errorf("worker template %s has no metadata", sharedTemplate)
-			}
-			cloneMeta["name"] = workerTemplate
-			if err := unstructured.SetNestedField(clone, missingImage, "spec", "template", "spec", "image", "name"); err != nil {
-				return "", err
-			}
-			copied, err := yaml.Marshal(clone)
-			if err != nil {
-				return "", err
-			}
-			workerCopy = string(copied)
-			out = append(out, trimmed)
-		case kind == "MachineDeployment":
-			refName, _, _ := unstructured.NestedString(obj, "spec", "template", "spec", "infrastructureRef", "name")
-			if refName != sharedTemplate {
-				out = append(out, trimmed)
-				break
-			}
-			if err := unstructured.SetNestedField(obj, workerTemplate, "spec", "template", "spec", "infrastructureRef", "name"); err != nil {
-				return "", err
-			}
-			rewritten, err := yaml.Marshal(obj)
-			if err != nil {
-				return "", err
-			}
-			out = append(out, strings.TrimSpace(string(rewritten)))
-			rewroteDeployment = true
-		default:
-			out = append(out, trimmed)
+		out = append(out, rewritten)
+		if copied != "" {
+			workerCopy = copied
 		}
+		rewroteDeployment = rewroteDeployment || changed
 	}
 	if workerCopy == "" || !rewroteDeployment {
 		return "", fmt.Errorf("cluster template did not contain worker template %s and a MachineDeployment that uses it", sharedTemplate)
 	}
 	out = append(out, strings.TrimSpace(workerCopy))
 	return strings.Join(out, "\n---\n") + "\n", nil
+}
+
+func rewriteWorkerImageDoc(trimmed, sharedTemplate, workerTemplate, missingImage string) (string, string, bool, error) {
+	obj := map[string]interface{}{}
+	if err := yaml.Unmarshal([]byte(trimmed), &obj); err != nil || obj["kind"] == nil {
+		return trimmed, "", false, nil
+	}
+	kind, _ := obj["kind"].(string)
+	meta, _ := obj["metadata"].(map[string]interface{})
+	name, _ := meta["name"].(string)
+	if kind == "NutanixMachineTemplate" && name == sharedTemplate {
+		copied, err := cloneWorkerTemplate(obj, sharedTemplate, workerTemplate, missingImage)
+		return trimmed, copied, false, err
+	}
+	if kind == "MachineDeployment" {
+		return retargetWorkerDeployment(trimmed, obj, sharedTemplate, workerTemplate)
+	}
+	return trimmed, "", false, nil
+}
+
+func cloneWorkerTemplate(obj map[string]interface{}, sharedTemplate, workerTemplate, missingImage string) (string, error) {
+	raw, err := yaml.Marshal(obj)
+	if err != nil {
+		return "", err
+	}
+	clone := map[string]interface{}{}
+	if err := yaml.Unmarshal(raw, &clone); err != nil {
+		return "", err
+	}
+	cloneMeta, _ := clone["metadata"].(map[string]interface{})
+	if cloneMeta == nil {
+		return "", fmt.Errorf("worker template %s has no metadata", sharedTemplate)
+	}
+	cloneMeta["name"] = workerTemplate
+	if err := unstructured.SetNestedField(clone, missingImage, "spec", "template", "spec", "image", "name"); err != nil {
+		return "", err
+	}
+	copied, err := yaml.Marshal(clone)
+	if err != nil {
+		return "", err
+	}
+	return string(copied), nil
+}
+
+func retargetWorkerDeployment(trimmed string, obj map[string]interface{}, sharedTemplate, workerTemplate string) (string, string, bool, error) {
+	refName, _, _ := unstructured.NestedString(obj, "spec", "template", "spec", "infrastructureRef", "name")
+	if refName != sharedTemplate {
+		return trimmed, "", false, nil
+	}
+	if err := unstructured.SetNestedField(obj, workerTemplate, "spec", "template", "spec", "infrastructureRef", "name"); err != nil {
+		return "", "", false, err
+	}
+	rewritten, err := yaml.Marshal(obj)
+	if err != nil {
+		return "", "", false, err
+	}
+	return strings.TrimSpace(string(rewritten)), "", true, nil
 }
 
 func machineDeploymentRecords(g Gomega, c client.Client, namespace, name string) []failurepropagation.FailureRecord {
