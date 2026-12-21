@@ -17,7 +17,7 @@ plus a thin binary (`test/simulator/cmd/ntnx-sim`).
 | clustermgmt | clusters list/get; storage containers list |
 | networking | subnets list/get |
 | prism | categories list/get/create/delete; domain managers list/get; tasks list/get |
-| operational | `GET /-/healthz`, `GET /-/stats`, `GET /-/vms`, `GET`/`PUT /-/faults`, `GET`/`PUT /-/timing` |
+| operational | `GET /-/healthz`, `GET /-/stats`, `GET /-/vms`, `POST /-/reset-vms`, `GET`/`PUT /-/faults`, `GET`/`PUT /-/timing` |
 
 Everything else under `/api` answers **501** so an unexpected call fails loudly
 instead of silently succeeding. Projects, metro/vHA (recovery plans, DR

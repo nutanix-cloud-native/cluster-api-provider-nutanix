@@ -40,6 +40,12 @@ func TestAssertNoOrphans(t *testing.T) {
 	require.False(t, AssertNoOrphans([]VMInfo{{ExtID: "1", Name: "orphan"}}, allowed).OK())
 }
 
+func TestAssertVMCount(t *testing.T) {
+	require.True(t, AssertVMCount(nil, 0).OK())
+	require.False(t, AssertVMCount([]VMInfo{{ExtID: "1"}}, 0).OK())
+	require.Equal(t, KindUnexpectedVMCount, AssertVMCount([]VMInfo{{ExtID: "1"}}, 2).Violations[0].Kind)
+}
+
 func TestAssertBijection(t *testing.T) {
 	bindings := []Binding{{
 		MachineName: "m1", NutanixMachineName: "m1",
@@ -55,4 +61,40 @@ func TestAssertBijection(t *testing.T) {
 		{MachineName: "m2", VMUUID: "u1", ProviderID: "nutanix://u1"},
 	}
 	require.False(t, AssertBijection(dupBind, []VMInfo{{ExtID: "u1", Name: "m1"}}).OK())
+
+	// Extra VM not referenced by any binding is an orphan.
+	extra := AssertBijection(bindings, []VMInfo{
+		{ExtID: "u1", Name: "m1"},
+		{ExtID: "u2", Name: "stray"},
+	})
+	require.False(t, extra.OK())
+	require.Equal(t, KindOrphanVM, extra.Violations[0].Kind)
+
+	// ProviderID mismatch.
+	badPID := AssertBijection([]Binding{{
+		MachineName: "m1", VMUUID: "u1", ProviderID: "nutanix://other",
+	}}, []VMInfo{{ExtID: "u1", Name: "m1"}})
+	require.False(t, badPID.OK())
+	require.Equal(t, KindProviderIDMismatch, badPID.Violations[0].Kind)
+
+	// Name mismatch on bound UUID.
+	badName := AssertBijection([]Binding{{
+		MachineName: "m1", NutanixMachineName: "nm1", VMUUID: "u1", ProviderID: "nutanix://u1",
+	}}, []VMInfo{{ExtID: "u1", Name: "other"}})
+	require.False(t, badName.OK())
+	require.Equal(t, KindBijectionBreak, badName.Violations[0].Kind)
+
+	// Pending binding (no UUID yet) may own a same-named VM.
+	pending := AssertBijection([]Binding{{
+		MachineName: "m1", NutanixMachineName: "nm1",
+	}}, []VMInfo{{ExtID: "u1", Name: "m1"}})
+	require.True(t, pending.OK())
+}
+
+func TestMergeResults(t *testing.T) {
+	a := Result{Violations: []Violation{{Kind: KindOrphanVM, Message: "a"}}}
+	b := Result{Violations: []Violation{{Kind: KindDuplicateByName, Message: "b"}}}
+	m := MergeResults(a, b)
+	require.Len(t, m.Violations, 2)
+	require.True(t, m.HasResourceViolation())
 }

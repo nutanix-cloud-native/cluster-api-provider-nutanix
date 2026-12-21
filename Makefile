@@ -257,7 +257,7 @@ test-sim: ntnx-sim ## Run the CAPX manager and CAPI core against ntnx-sim under 
 	KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" bin/simrun --machines $(SIM_MACHINES) $(SIM_ARGS)
 
 # Resource-correctness campaign (orphan/duplicate detection across failure scenarios).
-# Full run is 1000 iterations (scale=1). Use SCALE=0.01 for a smoke pass.
+# Full run is 1000 iterations (RESOURCE_CORRECTNESS_SCALE=1). Use 0.01 for a smoke pass.
 RESOURCE_CORRECTNESS_SCALE ?= 1
 RESOURCE_CORRECTNESS_ARGS ?=
 .PHONY: test-resource-correctness

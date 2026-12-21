@@ -18,6 +18,7 @@ package resourcecorrectness
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -30,12 +31,20 @@ func AssertNoDuplicatesByName(vms []VMInfo) Result {
 	for _, vm := range vms {
 		byName[vm.Name] = append(byName[vm.Name], vm.ExtID)
 	}
-	for name, ids := range byName {
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		ids := byName[name]
 		if len(ids) > 1 {
+			sorted := append([]string(nil), ids...)
+			sort.Strings(sorted)
 			r.Violations = append(r.Violations, Violation{
 				Kind:    KindDuplicateByName,
 				Message: fmt.Sprintf("name %q maps to %d VMs", name, len(ids)),
-				Detail:  strings.Join(ids, ","),
+				Detail:  strings.Join(sorted, ","),
 			})
 		}
 	}
@@ -52,6 +61,7 @@ func AssertNoOrphans(vms []VMInfo, allowedNames map[string]struct{}) Result {
 			for _, vm := range vms {
 				names = append(names, fmt.Sprintf("%s(%s)", vm.Name, vm.ExtID))
 			}
+			sort.Strings(names)
 			r.Violations = append(r.Violations, Violation{
 				Kind:    KindOrphanVM,
 				Message: fmt.Sprintf("%d orphan VM(s) remain after GC", len(vms)),
@@ -84,14 +94,15 @@ func AssertVMCount(vms []VMInfo, want int) Result {
 	return r
 }
 
-// AssertBijection checks 1:1 Machine/NutanixMachine ↔ Prism VM ownership for
-// bindings that already have a vmUUID (provisioned / leftover-recorded).
+// AssertBijection checks 1:1 Machine/NutanixMachine ↔ Prism VM ownership.
+// Bindings with a vmUUID must map to exactly one Prism VM; every Prism VM must
+// either match a bound UUID or the Machine name of a binding that has not
+// recorded a UUID yet.
 func AssertBijection(bindings []Binding, vms []VMInfo) Result {
 	var r Result
 	r.Violations = append(r.Violations, AssertNoDuplicatesByName(vms).Violations...)
 
 	byUUID := map[string]VMInfo{}
-	byName := map[string][]VMInfo{}
 	for _, vm := range vms {
 		if prev, ok := byUUID[vm.ExtID]; ok {
 			r.Violations = append(r.Violations, Violation{
@@ -101,21 +112,28 @@ func AssertBijection(bindings []Binding, vms []VMInfo) Result {
 			})
 		}
 		byUUID[vm.ExtID] = vm
-		byName[vm.Name] = append(byName[vm.Name], vm)
 	}
 
-	seenUUID := map[string]string{} // uuid -> machine name
+	boundUUIDs := map[string]string{}   // uuid -> machine name
+	pendingNames := map[string]string{} // machine name -> nutanixmachine (no uuid yet)
 	for _, b := range bindings {
+		expectedName := b.MachineName
+		if expectedName == "" {
+			expectedName = b.NutanixMachineName
+		}
 		if b.VMUUID == "" {
+			if expectedName != "" {
+				pendingNames[expectedName] = b.NutanixMachineName
+			}
 			continue
 		}
-		if other, ok := seenUUID[b.VMUUID]; ok {
+		if other, ok := boundUUIDs[b.VMUUID]; ok {
 			r.Violations = append(r.Violations, Violation{
 				Kind:    KindDuplicateUUID,
 				Message: fmt.Sprintf("machines %q and %q share vmUUID %s", other, b.MachineName, b.VMUUID),
 			})
 		}
-		seenUUID[b.VMUUID] = b.MachineName
+		boundUUIDs[b.VMUUID] = b.MachineName
 
 		wantProviderID := providerIDPrefix + b.VMUUID
 		if b.ProviderID != "" && b.ProviderID != wantProviderID {
@@ -133,16 +151,26 @@ func AssertBijection(bindings []Binding, vms []VMInfo) Result {
 			})
 			continue
 		}
-		expectedName := b.MachineName
-		if expectedName == "" {
-			expectedName = b.NutanixMachineName
-		}
 		if vm.Name != expectedName && vm.Name != b.NutanixMachineName {
 			r.Violations = append(r.Violations, Violation{
 				Kind:    KindBijectionBreak,
 				Message: fmt.Sprintf("machine %q vmUUID %s has Prism name %q", b.MachineName, b.VMUUID, vm.Name),
 			})
 		}
+	}
+
+	// Reverse: every Prism VM must be claimed by a binding.
+	for _, vm := range vms {
+		if _, ok := boundUUIDs[vm.ExtID]; ok {
+			continue
+		}
+		if _, ok := pendingNames[vm.Name]; ok {
+			continue
+		}
+		r.Violations = append(r.Violations, Violation{
+			Kind:    KindOrphanVM,
+			Message: fmt.Sprintf("Prism VM %q (%s) is not referenced by any Machine/NutanixMachine", vm.Name, vm.ExtID),
+		})
 	}
 	return r
 }

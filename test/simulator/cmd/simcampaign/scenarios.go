@@ -19,7 +19,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,7 +36,18 @@ type campaignCtx struct {
 	workdir  string
 	iter     int
 	scenario string
-	failFast bool
+}
+
+type checkError struct {
+	Result   rc.Result
+	Evidence string
+}
+
+func (e *checkError) Error() string {
+	if e.Evidence == "" {
+		return e.Result.Error()
+	}
+	return fmt.Sprintf("%s [evidence=%s]", e.Result.Error(), e.Evidence)
 }
 
 type iterResult struct {
@@ -67,7 +77,7 @@ func (cc *campaignCtx) check(checkpoint string, wantVMs int, requireBijection bo
 		parts = append(parts, rc.AssertNoOrphans(vms, nil))
 	}
 	if requireBijection {
-		parts = append(parts, rc.AssertBijection(bindings, toVMInfo(vms)))
+		parts = append(parts, rc.AssertBijection(bindings, vms))
 	}
 	res := rc.MergeResults(parts...)
 	if res.OK() {
@@ -75,16 +85,14 @@ func (cc *campaignCtx) check(checkpoint string, wantVMs int, requireBijection bo
 	}
 	dir, dumpErr := rc.DumpEvidence(cc.ctx, rc.EvidenceInput{
 		Workdir: cc.workdir, Iteration: cc.iter, Scenario: cc.scenario,
-		Checkpoint: checkpoint, Result: res, Bindings: bindings, VMs: toVMInfo(vms),
+		Checkpoint: checkpoint, Result: res, Bindings: bindings, VMs: vms,
 		Sim: cc.sim, K8s: cc.k8s, Namespace: ns,
 	})
 	if dumpErr != nil {
 		return fmt.Errorf("%w (evidence dump failed: %v)", res, dumpErr)
 	}
-	return fmt.Errorf("%w [evidence=%s]", res, dir)
+	return &checkError{Result: res, Evidence: dir}
 }
-
-func toVMInfo(vms []rc.VMInfo) []rc.VMInfo { return vms }
 
 func (cc *campaignCtx) resetSim() error {
 	if err := cc.sim.ClearFaults(); err != nil {
@@ -93,11 +101,15 @@ func (cc *campaignCtx) resetSim() error {
 	return cc.sim.ResetTiming()
 }
 
+func (cc *campaignCtx) createCluster() error {
+	return createCluster(cc.ctx, cc.k8s, cc.h.simPort)
+}
+
 func runS1(cc *campaignCtx) error {
 	if err := cc.resetSim(); err != nil {
 		return err
 	}
-	if err := createCluster(cc.ctx, cc.k8s); err != nil {
+	if err := cc.createCluster(); err != nil {
 		return err
 	}
 	if err := createMachines(cc.ctx, cc.k8s, 1); err != nil {
@@ -122,7 +134,7 @@ func runS2(cc *campaignCtx) error {
 	if err := cc.resetSim(); err != nil {
 		return err
 	}
-	if err := createCluster(cc.ctx, cc.k8s); err != nil {
+	if err := cc.createCluster(); err != nil {
 		return err
 	}
 	if err := createMachines(cc.ctx, cc.k8s, 10); err != nil {
@@ -155,7 +167,7 @@ func runS3(cc *campaignCtx) error {
 	}); err != nil {
 		return err
 	}
-	if err := createCluster(cc.ctx, cc.k8s); err != nil {
+	if err := cc.createCluster(); err != nil {
 		return err
 	}
 	if err := createMachines(cc.ctx, cc.k8s, 1); err != nil {
@@ -201,7 +213,7 @@ func runS4(cc *campaignCtx) error {
 	}); err != nil {
 		return err
 	}
-	if err := createCluster(cc.ctx, cc.k8s); err != nil {
+	if err := cc.createCluster(); err != nil {
 		return err
 	}
 	if err := createMachines(cc.ctx, cc.k8s, 1); err != nil {
@@ -233,7 +245,7 @@ func runS5(cc *campaignCtx) error {
 	if err := cc.sim.PutTiming(rc.TimingConfig{VMCreate: "4s", VMPowerOn: "0s", VMDelete: "0s"}); err != nil {
 		return err
 	}
-	if err := createCluster(cc.ctx, cc.k8s); err != nil {
+	if err := cc.createCluster(); err != nil {
 		return err
 	}
 	if err := createMachines(cc.ctx, cc.k8s, 1); err != nil {
@@ -243,28 +255,44 @@ func runS5(cc *campaignCtx) error {
 	if err != nil {
 		return err
 	}
-	reqBefore := ""
-	{
-		nm := &infrav1.NutanixMachine{}
-		if err := cc.k8s.Get(cc.ctx, client.ObjectKey{Namespace: ns, Name: name}, nm); err != nil {
-			return err
-		}
-		reqBefore = nm.Annotations[controllers.VMCreationRequestIDAnnotation]
+	nm := &infrav1.NutanixMachine{}
+	if err := cc.k8s.Get(cc.ctx, client.ObjectKey{Namespace: ns, Name: name}, nm); err != nil {
+		return err
+	}
+	reqBefore := nm.Annotations[controllers.VMCreationRequestIDAnnotation]
+	if reqBefore == "" {
+		return fmt.Errorf("expected vm-creation-request-id before restart")
 	}
 	if err := cc.h.restartCAPX(cc.ctx); err != nil {
+		return err
+	}
+	// While create is still in flight, the same request/task ids must be reused.
+	if err := waitFor(cc.ctx, "same create ids after restart", func() (bool, string, error) {
+		cur := &infrav1.NutanixMachine{}
+		if err := cc.k8s.Get(cc.ctx, client.ObjectKey{Namespace: ns, Name: name}, cur); err != nil {
+			return false, "", err
+		}
+		if cur.Status.VmUUID != "" && cur.Status.Ready {
+			return true, "already provisioned", nil
+		}
+		task := cur.Annotations[controllers.VMCreationTaskIDAnnotation]
+		req := cur.Annotations[controllers.VMCreationRequestIDAnnotation]
+		if task != "" && task != taskBefore {
+			return false, "", fmt.Errorf("task id changed after restart: %s -> %s", taskBefore, task)
+		}
+		if req != "" && req != reqBefore {
+			return false, "", fmt.Errorf("request id changed after restart: %s -> %s", reqBefore, req)
+		}
+		if task == taskBefore || req == reqBefore {
+			return true, fmt.Sprintf("task=%s req=%s", task, req), nil
+		}
+		return false, fmt.Sprintf("task=%q req=%q", task, req), nil
+	}); err != nil {
 		return err
 	}
 	if err := waitMachinesProvisioned(cc.ctx, cc.k8s, 1); err != nil {
 		return err
 	}
-	nm := &infrav1.NutanixMachine{}
-	if err := cc.k8s.Get(cc.ctx, client.ObjectKey{Namespace: ns, Name: name}, nm); err != nil {
-		return err
-	}
-	// After success annotations may clear; during restart the same ids must have been reused.
-	// Verify no duplicate VM and bijection.
-	_ = taskBefore
-	_ = reqBefore
 	if err := cc.check("post-restart-create", 1, true); err != nil {
 		return err
 	}
@@ -282,7 +310,7 @@ func runS6(cc *campaignCtx) error {
 		return err
 	}
 	name := machineName(0)
-	if err := createCluster(cc.ctx, cc.k8s); err != nil {
+	if err := cc.createCluster(); err != nil {
 		return err
 	}
 	if err := createMachines(cc.ctx, cc.k8s, 1); err != nil {
@@ -298,7 +326,6 @@ func runS6(cc *campaignCtx) error {
 		return err
 	}
 	if _, err := waitDeleteTaskAnnotation(cc.ctx, cc.k8s, name); err != nil {
-		// Machine may already be gone if delete was fast; still restart and assert GC.
 		fmt.Printf("  note: delete annotation wait: %v\n", err)
 	}
 	if err := cc.h.restartCAPX(cc.ctx); err != nil {
@@ -325,7 +352,7 @@ func runS7(cc *campaignCtx) error {
 	if err := cc.sim.PutTiming(rc.TimingConfig{VMCreate: "3s", VMPowerOn: "0s", VMDelete: "0s"}); err != nil {
 		return err
 	}
-	if err := createCluster(cc.ctx, cc.k8s); err != nil {
+	if err := cc.createCluster(); err != nil {
 		return err
 	}
 	if err := createMachines(cc.ctx, cc.k8s, 1); err != nil {
@@ -335,16 +362,21 @@ func runS7(cc *campaignCtx) error {
 	if err != nil {
 		return err
 	}
-	time.Sleep(500 * time.Millisecond)
-	nm := &infrav1.NutanixMachine{}
-	if err := cc.k8s.Get(cc.ctx, client.ObjectKey{Namespace: ns, Name: name}, nm); err != nil {
-		return err
-	}
-	task2 := nm.Annotations[controllers.VMCreationTaskIDAnnotation]
-	if task2 != "" && task1 != "" && task2 != task1 {
-		return fmt.Errorf("create task id changed while create in flight: %s -> %s", task1, task2)
-	}
-	if err := waitMachinesProvisioned(cc.ctx, cc.k8s, 1); err != nil {
+	// Poll until provisioned; fail if the create task id ever changes.
+	if err := waitFor(cc.ctx, "async create without second task", func() (bool, string, error) {
+		nm := &infrav1.NutanixMachine{}
+		if err := cc.k8s.Get(cc.ctx, client.ObjectKey{Namespace: ns, Name: name}, nm); err != nil {
+			return false, "", err
+		}
+		task := nm.Annotations[controllers.VMCreationTaskIDAnnotation]
+		if task != "" && task != task1 {
+			return false, "", fmt.Errorf("create task id changed while in flight: %s -> %s", task1, task)
+		}
+		if nm.Status.Ready && nm.Status.VmUUID != "" {
+			return true, "provisioned", nil
+		}
+		return false, fmt.Sprintf("task=%q ready=%v", task, nm.Status.Ready), nil
+	}); err != nil {
 		return err
 	}
 	if err := cc.check("post-async-create", 1, true); err != nil {
@@ -364,7 +396,7 @@ func runS8(cc *campaignCtx) error {
 		return err
 	}
 	name := machineName(0)
-	if err := createCluster(cc.ctx, cc.k8s); err != nil {
+	if err := cc.createCluster(); err != nil {
 		return err
 	}
 	if err := createMachines(cc.ctx, cc.k8s, 1); err != nil {
@@ -383,8 +415,8 @@ func runS8(cc *campaignCtx) error {
 	if err := deleteCAPIMachine(cc.ctx, cc.k8s, name); err != nil {
 		return err
 	}
-	// Wait until the first delete failure is observed or the machine is gone after retry.
-	_ = waitFor(cc.ctx, "delete failed or machine gone", func() (bool, string, error) {
+	sawDeletionFailed := false
+	if err := waitFor(cc.ctx, "delete failed then retried", func() (bool, string, error) {
 		nm := &infrav1.NutanixMachine{}
 		err := cc.k8s.Get(cc.ctx, client.ObjectKey{Namespace: ns, Name: name}, nm)
 		if apierrors.IsNotFound(err) {
@@ -395,11 +427,23 @@ func runS8(cc *campaignCtx) error {
 		}
 		for _, cond := range nm.Status.Conditions {
 			if cond.Reason == "DeletionFailed" {
+				sawDeletionFailed = true
 				return true, "DeletionFailed", nil
 			}
 		}
 		return false, "waiting", nil
-	})
+	}); err != nil {
+		return err
+	}
+	if !sawDeletionFailed {
+		snap, err := cc.sim.Stats()
+		if err != nil {
+			return err
+		}
+		if snap.Faults["task_failure_kVmDelete"] < 1 {
+			return fmt.Errorf("S8 did not observe DeletionFailed or a failed delete task injection")
+		}
+	}
 	if err := cc.sim.ClearFaults(); err != nil {
 		return err
 	}

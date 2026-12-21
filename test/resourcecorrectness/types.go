@@ -28,7 +28,8 @@ type Binding struct {
 	Ready              bool   `json:"ready"`
 }
 
-// VMInfo is a minimal Prism VM view used by asserts.
+// VMInfo is a minimal Prism VM view used by asserts. JSON tags match
+// simulator.VMListEntry so GET /-/vms can decode directly.
 type VMInfo struct {
 	ExtID      string `json:"extId"`
 	Name       string `json:"name"`
@@ -39,11 +40,11 @@ type VMInfo struct {
 type Kind string
 
 const (
-	KindDuplicateByName Kind = "duplicate_by_name"
-	KindDuplicateUUID   Kind = "duplicate_uuid"
-	KindOrphanVM        Kind = "orphan_vm"
-	KindMissingVM       Kind = "missing_vm"
-	KindBijectionBreak  Kind = "bijection_break"
+	KindDuplicateByName    Kind = "duplicate_by_name"
+	KindDuplicateUUID      Kind = "duplicate_uuid"
+	KindOrphanVM           Kind = "orphan_vm"
+	KindMissingVM          Kind = "missing_vm"
+	KindBijectionBreak     Kind = "bijection_break"
 	KindProviderIDMismatch Kind = "provider_id_mismatch"
 	KindUnexpectedVMCount  Kind = "unexpected_vm_count"
 )
@@ -78,4 +79,17 @@ func (r Result) Error() string {
 		msgs = append(msgs, v.Error())
 	}
 	return fmt.Sprintf("%d violation(s): %v", len(r.Violations), msgs)
+}
+
+// HasResourceViolation reports whether any violation is an orphan/duplicate/
+// bijection class (as opposed to a harness timeout).
+func (r Result) HasResourceViolation() bool {
+	for _, v := range r.Violations {
+		switch v.Kind {
+		case KindDuplicateByName, KindDuplicateUUID, KindOrphanVM, KindMissingVM,
+			KindBijectionBreak, KindProviderIDMismatch, KindUnexpectedVMCount:
+			return true
+		}
+	}
+	return false
 }

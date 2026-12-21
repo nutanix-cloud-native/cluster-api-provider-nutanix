@@ -51,7 +51,7 @@ func ensureNamespace(ctx context.Context, c client.Client) error {
 	return nil
 }
 
-func createCluster(ctx context.Context, c client.Client) error {
+func createCluster(ctx context.Context, c client.Client, simPort int) error {
 	if err := ensureNamespace(ctx, c); err != nil {
 		return err
 	}
@@ -76,7 +76,7 @@ func createCluster(ctx context.Context, c client.Client) error {
 				ControlPlaneEndpoint: capiv1beta1.APIEndpoint{Host: "10.10.255.1", Port: 6443},
 				PrismCentral: &credentials.NutanixPrismEndpoint{
 					Address:  "127.0.0.1",
-					Port:     9440,
+					Port:     int32(simPort),
 					Insecure: true,
 					CredentialRef: &credentials.NutanixCredentialReference{
 						Kind: credentials.SecretKind, Name: clusterN + "-pc-creds", Namespace: ns,
@@ -311,16 +311,20 @@ func deleteCluster(ctx context.Context, c client.Client) error {
 }
 
 func cleanupIteration(ctx context.Context, c client.Client) error {
-	_ = deleteMachines(ctx, c)
-	_ = deleteCluster(ctx, c)
-	// Best-effort remove leftover secrets so the next iteration can recreate.
+	var first error
+	if err := deleteMachines(ctx, c); err != nil && first == nil {
+		first = err
+	}
+	if err := deleteCluster(ctx, c); err != nil && first == nil {
+		first = err
+	}
 	sl := &corev1.SecretList{}
 	if err := c.List(ctx, sl, client.InNamespace(ns)); err == nil {
 		for i := range sl.Items {
 			_ = c.Delete(ctx, &sl.Items[i])
 		}
 	}
-	return nil
+	return first
 }
 
 func waitFor(ctx context.Context, what string, check func() (bool, string, error)) error {
@@ -338,6 +342,7 @@ func waitFor(ctx context.Context, what string, check func() (bool, string, error
 		} else if ok {
 			return nil
 		} else if status != last || time.Since(report) > 5*time.Second {
+			fmt.Printf("  waiting for %s: %s\n", what, status)
 			last, report = status, time.Now()
 		}
 		select {

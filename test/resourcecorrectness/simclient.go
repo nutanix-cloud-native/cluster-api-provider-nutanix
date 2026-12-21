@@ -19,11 +19,15 @@ package resourcecorrectness
 import (
 	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"time"
+
+	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/test/simulator"
 )
 
 // SimClient talks to ntnx-sim operational endpoints (/-/vms, /-/stats, /-/faults).
@@ -32,17 +36,28 @@ type SimClient struct {
 	HTTPClient *http.Client
 }
 
-// NewSimClient returns a client that skips TLS verify (ntnx-sim self-signed cert).
-func NewSimClient(baseURL string) *SimClient {
+// NewSimClientWithCA returns a client that trusts the ntnx-sim CA PEM at caPath.
+func NewSimClientWithCA(baseURL, caPath string) (*SimClient, error) {
+	pem, err := os.ReadFile(caPath)
+	if err != nil {
+		return nil, fmt.Errorf("reading sim CA %s: %w", caPath, err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("no certificates found in %s", caPath)
+	}
 	return &SimClient{
 		BaseURL: baseURL,
 		HTTPClient: &http.Client{
 			Timeout: 10 * time.Second,
 			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // test-only sim
+				TLSClientConfig: &tls.Config{
+					MinVersion: tls.VersionTLS12,
+					RootCAs:    pool,
+				},
 			},
 		},
-	}
+	}, nil
 }
 
 // ListVMs returns every VM currently held by the simulator.
@@ -65,6 +80,20 @@ func (c *SimClient) ListVMs() ([]VMInfo, error) {
 	return payload.VMs, nil
 }
 
+// ResetVMs clears every VM from the simulator store.
+func (c *SimClient) ResetVMs() error {
+	resp, err := c.HTTPClient.Post(c.BaseURL+"/-/reset-vms", "application/json", http.NoBody)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("POST /-/reset-vms: status %d: %s", resp.StatusCode, body)
+	}
+	return nil
+}
+
 // StatsJSON fetches /-/stats raw JSON for evidence dumps.
 func (c *SimClient) StatsJSON() ([]byte, error) {
 	resp, err := c.HTTPClient.Get(c.BaseURL + "/-/stats")
@@ -75,16 +104,31 @@ func (c *SimClient) StatsJSON() ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
-// FaultConfig is the mutable fault injection document for PUT /-/faults.
-type FaultConfig struct {
-	TaskFailureEvery     int    `json:"taskFailureEvery,omitempty"`
-	TaskFailureCode      string `json:"taskFailureCode,omitempty"`
-	TaskFailureMessage   string `json:"taskFailureMessage,omitempty"`
-	LeftoverOnCreateFail bool   `json:"leftoverOnCreateFail,omitempty"`
-	FailNextCreates      int    `json:"failNextCreates,omitempty"`
-	FailNextDeletes      int    `json:"failNextDeletes,omitempty"`
-	FailNextPowerOns     int    `json:"failNextPowerOns,omitempty"`
+// StatsSnapshot is a minimal decode of /-/stats for campaign assertions.
+type StatsSnapshot struct {
+	VMs    int                       `json:"vms"`
+	Faults map[string]uint64         `json:"faults"`
+	Tasks  map[string]*taskStatCount `json:"tasks"`
 }
+
+type taskStatCount struct {
+	Succeeded uint64 `json:"succeeded"`
+	Failed    uint64 `json:"failed"`
+}
+
+// Stats decodes /-/stats.
+func (c *SimClient) Stats() (StatsSnapshot, error) {
+	var snap StatsSnapshot
+	raw, err := c.StatsJSON()
+	if err != nil {
+		return snap, err
+	}
+	err = json.Unmarshal(raw, &snap)
+	return snap, err
+}
+
+// FaultConfig reuses simulator.Faults so new fields are not silently dropped.
+type FaultConfig = simulator.Faults
 
 // GetFaults reads the current fault configuration.
 func (c *SimClient) GetFaults() (FaultConfig, error) {

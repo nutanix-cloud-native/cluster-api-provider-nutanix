@@ -123,6 +123,7 @@ func (s *Simulator) registerRoutes() {
 	})
 	m.HandleFunc("GET /-/stats", s.handleStats)
 	m.HandleFunc("GET /-/vms", s.handleListSimVMs)
+	m.HandleFunc("POST /-/reset-vms", s.handleResetVMs)
 	m.HandleFunc("GET /-/faults", s.handleGetFaults)
 	m.HandleFunc("PUT /-/faults", s.handlePutFaults)
 	m.HandleFunc("GET /-/timing", s.handleGetTiming)
@@ -426,6 +427,12 @@ type VMListEntry struct {
 	PowerState string `json:"powerState,omitempty"`
 }
 
+func (s *Simulator) handleResetVMs(w http.ResponseWriter, _ *http.Request) {
+	s.ResetVMs()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "vms": 0})
+}
+
 func (s *Simulator) handleListSimVMs(w http.ResponseWriter, _ *http.Request) {
 	s.store.mu.RLock()
 	defer s.store.mu.RUnlock()
@@ -498,21 +505,31 @@ func (s *Simulator) handleGetTiming(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+// timing returns a snapshot of task durations. Callers must not mutate cfg.Timing
+// concurrently without faultsMu; use this instead of reading s.cfg.Timing directly.
+func (s *Simulator) timing() Timing {
+	s.faultsMu.Lock()
+	defer s.faultsMu.Unlock()
+	return s.cfg.Timing
+}
+
 func (s *Simulator) handlePutTiming(w http.ResponseWriter, r *http.Request) {
 	var incoming timingPayload
 	if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
 		writeBadRequest(w, err.Error())
 		return
 	}
-	s.faultsMu.Lock()
-	defer s.faultsMu.Unlock()
+	// Parse all fields first so a bad value does not partially apply.
+	var (
+		create, powerOn, delete, update *time.Duration
+	)
 	if incoming.VMCreate != "" {
 		d, err := time.ParseDuration(incoming.VMCreate)
 		if err != nil {
 			writeBadRequest(w, "vmCreate: "+err.Error())
 			return
 		}
-		s.cfg.Timing.VMCreate = d
+		create = &d
 	}
 	if incoming.VMPowerOn != "" {
 		d, err := time.ParseDuration(incoming.VMPowerOn)
@@ -520,7 +537,7 @@ func (s *Simulator) handlePutTiming(w http.ResponseWriter, r *http.Request) {
 			writeBadRequest(w, "vmPowerOn: "+err.Error())
 			return
 		}
-		s.cfg.Timing.VMPowerOn = d
+		powerOn = &d
 	}
 	if incoming.VMDelete != "" {
 		d, err := time.ParseDuration(incoming.VMDelete)
@@ -528,7 +545,7 @@ func (s *Simulator) handlePutTiming(w http.ResponseWriter, r *http.Request) {
 			writeBadRequest(w, "vmDelete: "+err.Error())
 			return
 		}
-		s.cfg.Timing.VMDelete = d
+		delete = &d
 	}
 	if incoming.VMUpdate != "" {
 		d, err := time.ParseDuration(incoming.VMUpdate)
@@ -536,15 +553,43 @@ func (s *Simulator) handlePutTiming(w http.ResponseWriter, r *http.Request) {
 			writeBadRequest(w, "vmUpdate: "+err.Error())
 			return
 		}
-		s.cfg.Timing.VMUpdate = d
+		update = &d
 	}
+	s.faultsMu.Lock()
+	if create != nil {
+		s.cfg.Timing.VMCreate = *create
+	}
+	if powerOn != nil {
+		s.cfg.Timing.VMPowerOn = *powerOn
+	}
+	if delete != nil {
+		s.cfg.Timing.VMDelete = *delete
+	}
+	if update != nil {
+		s.cfg.Timing.VMUpdate = *update
+	}
+	out := s.cfg.Timing
+	s.faultsMu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(timingPayload{
-		VMCreate:  s.cfg.Timing.VMCreate.String(),
-		VMPowerOn: s.cfg.Timing.VMPowerOn.String(),
-		VMDelete:  s.cfg.Timing.VMDelete.String(),
-		VMUpdate:  s.cfg.Timing.VMUpdate.String(),
+		VMCreate:  out.VMCreate.String(),
+		VMPowerOn: out.VMPowerOn.String(),
+		VMDelete:  out.VMDelete.String(),
+		VMUpdate:  out.VMUpdate.String(),
 	})
+}
+
+// ResetVMs removes every VM from the store. Used by the campaign when an
+// iteration leaves leftovers that would poison later scenarios.
+func (s *Simulator) ResetVMs() {
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	for id, rec := range s.store.vms {
+		s.releaseAddresses(rec)
+		delete(s.store.vms, id)
+	}
+	s.store.creates = map[string]*createAttempt{}
+	s.store.createByTask = map[string]string{}
 }
 
 // deepCopyVM returns an independent copy of vm via JSON round-trip, which is
