@@ -692,7 +692,13 @@ func (r *NutanixMachineFailureAnnotationReconciler) markNameIfPresent(ctx contex
 
 func (r *NutanixMachineFailureAnnotationReconciler) freshParent(ctx context.Context, sample client.Object, key types.NamespacedName) (client.Object, error) {
 	current := sample.DeepCopyObject().(client.Object)
-	if err := r.Get(ctx, key, current); err != nil {
+	// The cache can lag a patch this controller just made. parentHasUID would
+	// then skip removal of the fallback copy, and nothing would retry it.
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	if err := reader.Get(ctx, key, current); err != nil {
 		return nil, err
 	}
 	return current, nil

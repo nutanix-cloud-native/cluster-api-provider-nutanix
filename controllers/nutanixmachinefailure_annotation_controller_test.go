@@ -480,19 +480,34 @@ func TestAnnotationReconcileRemovesClusterCopyWhenTheListLags(t *testing.T) {
 		}),
 	}
 	r := newAnnotationReconciler(t, nm, md, cluster)
-	r.Client = staleListClient{Client: r.Client}
+	direct := r.Client
+	r.APIReader = direct
+	r.Client = staleParentClient{Client: direct}
 
 	_, err := r.Reconcile(context.Background(), requestFor(nm))
 	require.NoError(t, err)
+	r.Client = direct
 	require.Len(t, annotationRecords(t, r, md), 1)
 	assert.Empty(t, annotationRecords(t, r, cluster))
 }
 
-type staleListClient struct {
+// staleParentClient serves list and get copies without the failure annotation.
+// The direct reader still returns what was stored.
+type staleParentClient struct {
 	client.Client
 }
 
-func (c staleListClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+func (c staleParentClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	annotations := obj.GetAnnotations()
+	delete(annotations, failurepropagation.AnnotationKey)
+	obj.SetAnnotations(annotations)
+	return nil
+}
+
+func (c staleParentClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
 	if err := c.Client.List(ctx, list, opts...); err != nil {
 		return err
 	}
