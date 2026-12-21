@@ -62,6 +62,10 @@ type Simulator struct {
 	reqSeq  atomic.Uint64
 	taskSeq atomic.Uint64
 
+	// faultsMu guards runtime updates to cfg.Faults via PUT /-/faults and
+	// the FailNext* counters decremented by decideTaskFailure.
+	faultsMu sync.Mutex
+
 	sessionsMu sync.Mutex
 	// sessions holds NTNX_IGW_SESSION values issued by /api/nutanix/v3/users/me.
 	sessions map[string]struct{}
@@ -118,6 +122,11 @@ func (s *Simulator) registerRoutes() {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	m.HandleFunc("GET /-/stats", s.handleStats)
+	m.HandleFunc("GET /-/vms", s.handleListSimVMs)
+	m.HandleFunc("GET /-/faults", s.handleGetFaults)
+	m.HandleFunc("PUT /-/faults", s.handlePutFaults)
+	m.HandleFunc("GET /-/timing", s.handleGetTiming)
+	m.HandleFunc("PUT /-/timing", s.handlePutTiming)
 
 	// SDK version negotiation: every v4 SDK module probes this before its
 	// first call and keeps probing until it gets an answer.
@@ -408,6 +417,134 @@ func (s *Simulator) handleStats(w http.ResponseWriter, _ *http.Request) {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(s.Stats())
+}
+
+// VMListEntry is one VM as returned by GET /-/vms.
+type VMListEntry struct {
+	ExtID      string `json:"extId"`
+	Name       string `json:"name"`
+	PowerState string `json:"powerState,omitempty"`
+}
+
+func (s *Simulator) handleListSimVMs(w http.ResponseWriter, _ *http.Request) {
+	s.store.mu.RLock()
+	defer s.store.mu.RUnlock()
+	vms := make([]VMListEntry, 0, len(s.store.vms))
+	for _, rec := range s.store.vms {
+		entry := VMListEntry{}
+		if rec.vm.ExtId != nil {
+			entry.ExtID = *rec.vm.ExtId
+		}
+		if rec.vm.Name != nil {
+			entry.Name = *rec.vm.Name
+		}
+		if rec.vm.PowerState != nil {
+			entry.PowerState = fmt.Sprint(*rec.vm.PowerState)
+		}
+		vms = append(vms, entry)
+	}
+	sort.Slice(vms, func(i, j int) bool { return vms[i].Name < vms[j].Name })
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"vms": vms})
+}
+
+func (s *Simulator) handleGetFaults(w http.ResponseWriter, _ *http.Request) {
+	s.faultsMu.Lock()
+	cfg := s.cfg.Faults
+	s.faultsMu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(cfg)
+}
+
+func (s *Simulator) handlePutFaults(w http.ResponseWriter, r *http.Request) {
+	var incoming Faults
+	if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
+		writeBadRequest(w, err.Error())
+		return
+	}
+	s.faultsMu.Lock()
+	// Preserve HTTP-level latency / rate-limit / 500 injection from process
+	// flags; task-oriented fields are replaced from the request body.
+	s.cfg.Faults.TaskFailureEvery = incoming.TaskFailureEvery
+	s.cfg.Faults.TaskFailureCode = incoming.TaskFailureCode
+	s.cfg.Faults.TaskFailureMessage = incoming.TaskFailureMessage
+	s.cfg.Faults.LeftoverOnCreateFail = incoming.LeftoverOnCreateFail
+	s.cfg.Faults.FailNextCreates = incoming.FailNextCreates
+	s.cfg.Faults.FailNextDeletes = incoming.FailNextDeletes
+	s.cfg.Faults.FailNextPowerOns = incoming.FailNextPowerOns
+	out := s.cfg.Faults
+	s.faultsMu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+type timingPayload struct {
+	VMCreate  string `json:"vmCreate,omitempty"`
+	VMPowerOn string `json:"vmPowerOn,omitempty"`
+	VMDelete  string `json:"vmDelete,omitempty"`
+	VMUpdate  string `json:"vmUpdate,omitempty"`
+}
+
+func (s *Simulator) handleGetTiming(w http.ResponseWriter, _ *http.Request) {
+	s.faultsMu.Lock()
+	t := s.cfg.Timing
+	s.faultsMu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(timingPayload{
+		VMCreate:  t.VMCreate.String(),
+		VMPowerOn: t.VMPowerOn.String(),
+		VMDelete:  t.VMDelete.String(),
+		VMUpdate:  t.VMUpdate.String(),
+	})
+}
+
+func (s *Simulator) handlePutTiming(w http.ResponseWriter, r *http.Request) {
+	var incoming timingPayload
+	if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
+		writeBadRequest(w, err.Error())
+		return
+	}
+	s.faultsMu.Lock()
+	defer s.faultsMu.Unlock()
+	if incoming.VMCreate != "" {
+		d, err := time.ParseDuration(incoming.VMCreate)
+		if err != nil {
+			writeBadRequest(w, "vmCreate: "+err.Error())
+			return
+		}
+		s.cfg.Timing.VMCreate = d
+	}
+	if incoming.VMPowerOn != "" {
+		d, err := time.ParseDuration(incoming.VMPowerOn)
+		if err != nil {
+			writeBadRequest(w, "vmPowerOn: "+err.Error())
+			return
+		}
+		s.cfg.Timing.VMPowerOn = d
+	}
+	if incoming.VMDelete != "" {
+		d, err := time.ParseDuration(incoming.VMDelete)
+		if err != nil {
+			writeBadRequest(w, "vmDelete: "+err.Error())
+			return
+		}
+		s.cfg.Timing.VMDelete = d
+	}
+	if incoming.VMUpdate != "" {
+		d, err := time.ParseDuration(incoming.VMUpdate)
+		if err != nil {
+			writeBadRequest(w, "vmUpdate: "+err.Error())
+			return
+		}
+		s.cfg.Timing.VMUpdate = d
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(timingPayload{
+		VMCreate:  s.cfg.Timing.VMCreate.String(),
+		VMPowerOn: s.cfg.Timing.VMPowerOn.String(),
+		VMDelete:  s.cfg.Timing.VMDelete.String(),
+		VMUpdate:  s.cfg.Timing.VMUpdate.String(),
+	})
 }
 
 // deepCopyVM returns an independent copy of vm via JSON round-trip, which is

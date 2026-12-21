@@ -384,6 +384,43 @@ func TestTaskFailureInjection(t *testing.T) {
 	require.Empty(t, found, "a failed create must not leave a VM that CAPX would adopt")
 }
 
+func TestLeftoverCreateFailureAndAdminAPIs(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Faults.FailNextCreates = 1
+	cfg.Faults.LeftoverOnCreateFail = true
+	cfg.Faults.TaskFailureCode = "VMM-30102"
+	cfg.Faults.TaskFailureMessage = "image not found"
+	env := newTestEnv(t, cfg)
+	client := env.convergedClient(t)
+	pe, subnet, image := seededIDs(t, env)
+
+	_, err := client.VMs.Create(context.Background(), capxVM("leftover", pe, subnet, image))
+	require.Error(t, err)
+	var taskErr *converged.TaskFailedError
+	require.ErrorAs(t, err, &taskErr)
+	require.NotEmpty(t, taskErr.Messages)
+	require.Equal(t, "VMM-30102", taskErr.Messages[0].Code)
+	found, err := client.VMs.List(context.Background(), converged.WithFilter("name eq 'leftover'"))
+	require.NoError(t, err)
+	require.Len(t, found, 1, "leftoverOnCreateFail must leave an adoptable VM")
+
+	resp := env.rawRequest(t, http.MethodGet, "/-/vms", nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var payload struct {
+		VMs []VMListEntry `json:"vms"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&payload))
+	require.NotEmpty(t, payload.VMs)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPut, env.server.URL+"/-/faults", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	put, err := env.rawClient().Do(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, put.StatusCode)
+	_ = put.Body.Close()
+}
+
 func TestInternalErrorInjection(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Faults.InternalErrorEvery = 1

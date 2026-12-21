@@ -555,7 +555,17 @@ func capiCRDDir() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("locating sigs.k8s.io/cluster-api module: %w", err)
 	}
-	return filepath.Join(string(bytes.TrimSpace(out)), "config", "crd", "bases"), nil
+	dir := string(bytes.TrimSpace(out))
+	candidates := []string{
+		filepath.Join(dir, "core", "config", "crd", "bases"),
+		filepath.Join(dir, "config", "crd", "bases"),
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && st.IsDir() {
+			return c, nil
+		}
+	}
+	return "", fmt.Errorf("CAPI CRD bases not found under %s", dir)
 }
 
 func labelCAPXCRDs(cfg *rest.Config) error {

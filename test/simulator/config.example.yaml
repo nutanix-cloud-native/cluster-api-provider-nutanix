@@ -15,6 +15,13 @@ faults:
   rateLimitEvery: 0   # answer 429 to every Nth request (SDK retries 5x at 3s)
   internalErrorEvery: 0
   taskFailureEvery: 0
+  # taskFailureCode / leftoverOnCreateFail / failNextCreates|Deletes|PowerOns
+  # can also be set at runtime via PUT /-/faults (see resource-correctness campaign).
+  taskFailureCode: ""
+  leftoverOnCreateFail: false
+  failNextCreates: 0
+  failNextDeletes: 0
+  failNextPowerOns: 0
 limits:
   maxVMs: 0           # 0 = unlimited
 # Reported by the domain manager. pc.7.5 keeps CAPX off the 7.6 project/GPU-profile path.

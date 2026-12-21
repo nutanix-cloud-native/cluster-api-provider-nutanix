@@ -17,7 +17,7 @@ plus a thin binary (`test/simulator/cmd/ntnx-sim`).
 | clustermgmt | clusters list/get; storage containers list |
 | networking | subnets list/get |
 | prism | categories list/get/create/delete; domain managers list/get; tasks list/get |
-| operational | `GET /-/healthz`, `GET /-/stats` (per-route request counters, task outcomes, injected faults, store sizes) |
+| operational | `GET /-/healthz`, `GET /-/stats`, `GET /-/vms`, `GET`/`PUT /-/faults`, `GET`/`PUT /-/timing` |
 
 Everything else under `/api` answers **501** so an unexpected call fails loudly
 instead of silently succeeding. Projects, metro/vHA (recovery plans, DR
@@ -108,7 +108,16 @@ version in `go.mod`), `ntnx-sim` and a driver (`cmd/simrun`), then:
 make test-sim                                                       # one machine, instant tasks
 make test-sim SIM_MACHINES=50 SIM_ARGS="--vm-create 10s --vm-power-on 15s"
 make test-sim SIM_MACHINES=50 SIM_ARGS="--vm-create 10s --vm-power-on 15s --max-concurrent-reconciles 50"
+
+# Resource-correctness campaign (orphan/duplicate detection across failure scenarios)
+make test-resource-correctness                                      # full 1000 iterations
+make test-resource-correctness RESOURCE_CORRECTNESS_SCALE=0.01      # smoke (~11 iters)
 ```
+
+`PUT /-/faults` controls VMM-coded task failures, leftover-on-create-fail, and
+one-shot `failNextCreates` / `failNextDeletes` / `failNextPowerOns`.
+`PUT /-/timing` adjusts create/power-on/delete task durations at runtime.
+`GET /-/vms` lists every VM currently in the store for bijection asserts.
 
 Logs, certificates and the kubeconfig land in the work directory printed at
 start (`--workdir` to choose it). `--keep` leaves everything running for
