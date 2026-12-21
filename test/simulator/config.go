@@ -66,8 +66,11 @@ type Timing struct {
 	VMUpdate  time.Duration `json:"vmUpdate,omitempty"`
 }
 
-// Faults configures fault injection. All counters are "every Nth request";
-// zero disables the fault.
+// Faults configures fault injection. RateLimitEvery / InternalErrorEvery /
+// TaskFailureEvery are "every Nth"; zero disables that fault. FailNext*
+// counters are one-shot and take precedence over TaskFailureEvery for the
+// matching operation. Mutable fields can also be updated at runtime via
+// PUT /-/faults.
 type Faults struct {
 	// Latency is added to every request before it is handled.
 	Latency time.Duration `json:"latency,omitempty"`
@@ -80,6 +83,21 @@ type Faults struct {
 	InternalErrorEvery int `json:"internalErrorEvery,omitempty"`
 	// TaskFailureEvery makes every Nth task finish FAILED instead of SUCCEEDED.
 	TaskFailureEvery int `json:"taskFailureEvery,omitempty"`
+	// TaskFailureCode is written into the failed task's ErrorMessages.Code
+	// (for example "VMM-10011" or "VMM-30102"). Empty defaults to "SIM-50000".
+	TaskFailureCode string `json:"taskFailureCode,omitempty"`
+	// TaskFailureMessage is the human-readable failed-task message. Empty
+	// defaults to "injected task failure".
+	TaskFailureMessage string `json:"taskFailureMessage,omitempty"`
+	// LeftoverOnCreateFail materializes the VM into the store even when a
+	// create task is injected as FAILED, so CAPX can adopt the leftover.
+	LeftoverOnCreateFail bool `json:"leftoverOnCreateFail,omitempty"`
+	// FailNextCreates fails the next N VM create tasks, then clears.
+	FailNextCreates int `json:"failNextCreates,omitempty"`
+	// FailNextDeletes fails the next N VM delete tasks, then clears.
+	FailNextDeletes int `json:"failNextDeletes,omitempty"`
+	// FailNextPowerOns fails the next N VM power-on tasks, then clears.
+	FailNextPowerOns int `json:"failNextPowerOns,omitempty"`
 }
 
 // Limits caps the simulated Prism Central.

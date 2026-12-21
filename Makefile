@@ -256,6 +256,17 @@ test-sim: ntnx-sim ## Run the CAPX manager and CAPI core against ntnx-sim under 
 	go build -o bin/simrun ./test/simulator/cmd/simrun
 	KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" bin/simrun --machines $(SIM_MACHINES) $(SIM_ARGS)
 
+# Resource-correctness campaign (orphan/duplicate detection across failure scenarios).
+# Full run is 1000 iterations (RESOURCE_CORRECTNESS_SCALE=1). Use 0.01 for a smoke pass.
+RESOURCE_CORRECTNESS_SCALE ?= 1
+RESOURCE_CORRECTNESS_ARGS ?=
+.PHONY: test-resource-correctness
+test-resource-correctness: ntnx-sim ## Run the resource-correctness failure campaign against ntnx-sim.
+	go build -o bin/manager .
+	go build -o bin/capi-manager sigs.k8s.io/cluster-api/core
+	go build -o bin/simcampaign ./test/simulator/cmd/simcampaign
+	KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" bin/simcampaign --scale $(RESOURCE_CORRECTNESS_SCALE) $(RESOURCE_CORRECTNESS_ARGS)
+
 .PHONY: build-e2e
 build-e2e: generate ## Build e2e binary.
 	echo "Git commit hash: ${GIT_COMMIT_HASH}"

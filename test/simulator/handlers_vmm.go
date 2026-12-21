@@ -142,7 +142,7 @@ func (s *Simulator) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 	})
 	// The VM stays out of the store until the task succeeds. A failed create
 	// must not be adoptable by a later list-by-name.
-	s.scheduleTask(task, s.cfg.Timing.VMCreate, func() (func(), string) {
+	s.scheduleTask(task, s.timing().VMCreate, func() (func(), string) {
 		s.store.vms[*vm.ExtId] = rec
 		rec.touch()
 		return s.vmHook(s.hooks.OnVMCreated, rec), ""
@@ -280,7 +280,7 @@ func (s *Simulator) handlePowerOnVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	task := s.newTask(opVMPowerOn, entityRef{extID: *rec.vm.ExtId, name: *rec.vm.Name, rel: relVM})
-	s.scheduleTask(task, s.cfg.Timing.VMPowerOn, func() (func(), string) {
+	s.scheduleTask(task, s.timing().VMPowerOn, func() (func(), string) {
 		if _, present := s.store.vms[*rec.vm.ExtId]; !present {
 			return nil, ""
 		}
@@ -304,7 +304,7 @@ func (s *Simulator) handlePowerOffVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	task := s.newTask(opVMPowerOff, entityRef{extID: *rec.vm.ExtId, name: *rec.vm.Name, rel: relVM})
-	s.scheduleTask(task, s.cfg.Timing.VMPowerOn, func() (func(), string) {
+	s.scheduleTask(task, s.timing().VMPowerOn, func() (func(), string) {
 		if _, present := s.store.vms[*rec.vm.ExtId]; !present {
 			return nil, ""
 		}
@@ -401,7 +401,7 @@ func (s *Simulator) handleAddVMCustomAttributes(w http.ResponseWriter, r *http.R
 		return
 	}
 	task := s.newTask(opVMUpdate, entityRef{extID: *rec.vm.ExtId, name: *rec.vm.Name, rel: relVM})
-	s.scheduleTask(task, s.cfg.Timing.VMUpdate, func() (func(), string) {
+	s.scheduleTask(task, s.timing().VMUpdate, func() (func(), string) {
 		if _, present := s.store.vms[*rec.vm.ExtId]; !present {
 			return nil, ""
 		}
@@ -435,7 +435,7 @@ func (s *Simulator) handleDeleteVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	task := s.newTask(opVMDelete, entityRef{extID: *rec.vm.ExtId, name: *rec.vm.Name, rel: relVM})
-	s.scheduleTask(task, s.cfg.Timing.VMDelete, func() (func(), string) {
+	s.scheduleTask(task, s.timing().VMDelete, func() (func(), string) {
 		if _, present := s.store.vms[*rec.vm.ExtId]; !present {
 			return nil, ""
 		}

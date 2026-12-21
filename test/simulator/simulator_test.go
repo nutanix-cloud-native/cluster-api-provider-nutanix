@@ -384,6 +384,136 @@ func TestTaskFailureInjection(t *testing.T) {
 	require.Empty(t, found, "a failed create must not leave a VM that CAPX would adopt")
 }
 
+func TestLeftoverCreateFailureAndAdminAPIs(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Faults.FailNextCreates = 1
+	cfg.Faults.LeftoverOnCreateFail = true
+	cfg.Faults.TaskFailureCode = "VMM-30102"
+	cfg.Faults.TaskFailureMessage = "image not found"
+	env := newTestEnv(t, cfg)
+	client := env.convergedClient(t)
+	pe, subnet, image := seededIDs(t, env)
+
+	_, err := client.VMs.Create(context.Background(), capxVM("leftover", pe, subnet, image))
+	require.Error(t, err)
+	var taskErr *converged.TaskFailedError
+	require.ErrorAs(t, err, &taskErr)
+	require.NotEmpty(t, taskErr.Messages)
+	require.Equal(t, "VMM-30102", taskErr.Messages[0].Code)
+	found, err := client.VMs.List(context.Background(), converged.WithFilter("name eq 'leftover'"))
+	require.NoError(t, err)
+	require.Len(t, found, 1, "leftoverOnCreateFail must leave an adoptable VM")
+
+	resp := env.rawRequest(t, http.MethodGet, "/-/vms", nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var payload struct {
+		VMs []VMListEntry `json:"vms"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&payload))
+	require.NotEmpty(t, payload.VMs)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPut, env.server.URL+"/-/faults", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	put, err := env.rawClient().Do(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, put.StatusCode)
+	_ = put.Body.Close()
+
+	getFaults := env.rawRequest(t, http.MethodGet, "/-/faults", nil)
+	require.Equal(t, http.StatusOK, getFaults.StatusCode)
+	var faults Faults
+	require.NoError(t, json.NewDecoder(getFaults.Body).Decode(&faults))
+	require.Equal(t, 0, faults.FailNextCreates)
+}
+
+func TestFailNextDeletesAndPowerOns(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Faults.FailNextDeletes = 1
+	cfg.Faults.TaskFailureCode = "VMM-10011"
+	env := newTestEnv(t, cfg)
+	client := env.convergedClient(t)
+	pe, subnet, image := seededIDs(t, env)
+
+	vm, err := client.VMs.Create(context.Background(), capxVM("del-me", pe, subnet, image))
+	require.NoError(t, err)
+	err = client.VMs.Delete(context.Background(), *vm.ExtId)
+	require.Error(t, err)
+	found, err := client.VMs.List(context.Background(), converged.WithFilter("name eq 'del-me'"))
+	require.NoError(t, err)
+	require.Len(t, found, 1, "failed delete must leave the VM")
+
+	require.NoError(t, client.VMs.Delete(context.Background(), *vm.ExtId))
+	found, err = client.VMs.List(context.Background(), converged.WithFilter("name eq 'del-me'"))
+	require.NoError(t, err)
+	require.Empty(t, found)
+
+	cfg2 := DefaultConfig()
+	cfg2.Faults.FailNextPowerOns = 1
+	cfg2.Faults.TaskFailureCode = "VMM-10011"
+	env2 := newTestEnv(t, cfg2)
+	client2 := env2.convergedClient(t)
+	pe2, subnet2, image2 := seededIDs(t, env2)
+	vm2, err := client2.VMs.Create(context.Background(), capxVM("pwr", pe2, subnet2, image2))
+	require.NoError(t, err)
+	op, err := client2.VMs.PowerOnVM(context.Background(), *vm2.ExtId)
+	require.NoError(t, err)
+	_, err = op.Wait(context.Background())
+	require.Error(t, err)
+	op, err = client2.VMs.PowerOnVM(context.Background(), *vm2.ExtId)
+	require.NoError(t, err)
+	_, err = op.Wait(context.Background())
+	require.NoError(t, err)
+}
+
+func TestFailNextCreatesPrecedenceAndOnesHot(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Faults.TaskFailureEvery = 1 // would fail every task
+	cfg.Faults.FailNextCreates = 1  // one-shot should consume first create only if we clear every after
+	cfg.Faults.TaskFailureCode = "VMM-10011"
+	env := newTestEnv(t, cfg)
+	client := env.convergedClient(t)
+	pe, subnet, image := seededIDs(t, env)
+
+	_, err := client.VMs.Create(context.Background(), capxVM("once", pe, subnet, image))
+	require.Error(t, err)
+
+	// Disable periodic failure; second create must succeed (FailNextCreates exhausted).
+	env.sim.faultsMu.Lock()
+	env.sim.cfg.Faults.TaskFailureEvery = 0
+	env.sim.cfg.Faults.FailNextCreates = 0
+	env.sim.faultsMu.Unlock()
+	_, err = client.VMs.Create(context.Background(), capxVM("twice", pe, subnet, image))
+	require.NoError(t, err)
+}
+
+func TestPutTimingAdminAPI(t *testing.T) {
+	env := newTestEnv(t, DefaultConfig())
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPut, env.server.URL+"/-/timing",
+		strings.NewReader(`{"vmCreate":"2s","vmPowerOn":"bad"}`))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := env.rawClient().Do(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	_ = resp.Body.Close()
+	require.Equal(t, time.Duration(0), env.sim.timing().VMCreate, "bad PUT must not partially apply")
+
+	req2, err := http.NewRequestWithContext(context.Background(), http.MethodPut, env.server.URL+"/-/timing",
+		strings.NewReader(`{"vmCreate":"1500ms","vmDelete":"250ms"}`))
+	require.NoError(t, err)
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := env.rawClient().Do(req2)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp2.StatusCode)
+	_ = resp2.Body.Close()
+	require.Equal(t, 1500*time.Millisecond, env.sim.timing().VMCreate)
+	require.Equal(t, 250*time.Millisecond, env.sim.timing().VMDelete)
+
+	get := env.rawRequest(t, http.MethodGet, "/-/timing", nil)
+	require.Equal(t, http.StatusOK, get.StatusCode)
+}
+
 func TestInternalErrorInjection(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Faults.InternalErrorEvery = 1

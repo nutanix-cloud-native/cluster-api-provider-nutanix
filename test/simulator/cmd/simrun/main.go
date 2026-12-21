@@ -24,7 +24,6 @@ limitations under the License.
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -39,15 +38,12 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/clientcmd"
-	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/utils/ptr"
 	capiv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1" //nolint:staticcheck // NutanixClusterSpec.ControlPlaneEndpoint is still the v1beta1 type
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -58,6 +54,7 @@ import (
 
 	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
 	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/test/simulator"
+	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/test/simulator/simharness"
 )
 
 const (
@@ -180,23 +177,8 @@ func run() error {
 
 // startEnvtest starts kube-apiserver and etcd with the CAPI and CAPX CRDs.
 func startEnvtest() (*rest.Config, *envtest.Environment, error) {
-	capiCRDs, err := capiCRDDir()
+	cfg, env, err := simharness.StartEnvtest(*repoRoot, *assets)
 	if err != nil {
-		return nil, nil, err
-	}
-	env := &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join(*repoRoot, "config/crd/bases"), capiCRDs},
-		BinaryAssetsDirectory: *assets,
-		ErrorIfCRDPathMissing: true,
-	}
-	cfg, err := env.Start()
-	if err != nil {
-		return nil, nil, fmt.Errorf("starting envtest: %w", err)
-	}
-	// kustomize normally stamps the CAPI contract-version label on the CAPX
-	// CRDs; CAPI core refuses to resolve infrastructure refs without it.
-	if err := labelCAPXCRDs(cfg); err != nil {
-		_ = env.Stop()
 		return nil, nil, err
 	}
 	fmt.Println("kube-apiserver:", cfg.Host)
@@ -223,7 +205,7 @@ func startProcesses(ctx context.Context, p *procs, cfg *rest.Config) error {
 		return err
 	}
 	kubeconfig := filepath.Join(*workdir, "kubeconfig")
-	if err := writeKubeconfig(cfg, kubeconfig); err != nil {
+	if err := simharness.WriteKubeconfig(cfg, kubeconfig); err != nil {
 		return err
 	}
 	bin, err := filepath.Abs(*binDir)
@@ -237,7 +219,18 @@ func startProcesses(ctx context.Context, p *procs, cfg *rest.Config) error {
 		"--vm-delete-duration", vmDelete.String(), "--log-level", "debug"); err != nil {
 		return err
 	}
-	if err := waitHTTP(ctx, "https://"+simAddr+"/-/healthz"); err != nil {
+	caPath := filepath.Join(*workdir, "sim-ca.pem")
+	for {
+		if st, err := os.Stat(caPath); err == nil && st.Size() > 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timed out waiting for %s", caPath)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if err := simharness.WaitHTTP(ctx, "https://"+simAddr+"/-/healthz", caPath); err != nil {
 		return err
 	}
 	kenv := []string{"KUBECONFIG=" + kubeconfig}
@@ -252,10 +245,10 @@ func startProcesses(ctx context.Context, p *procs, cfg *rest.Config) error {
 		fmt.Sprintf("--max-concurrent-reconciles=%d", *concurrent)); err != nil {
 		return err
 	}
-	if err := waitHTTP(ctx, "http://127.0.0.1:29441/healthz"); err != nil {
+	if err := simharness.WaitHTTP(ctx, "http://127.0.0.1:29441/healthz"); err != nil {
 		return fmt.Errorf("capi-manager: %w (see %s)", err, filepath.Join(*workdir, "capi-manager.log"))
 	}
-	if err := waitHTTP(ctx, "http://127.0.0.1:19441/healthz"); err != nil {
+	if err := simharness.WaitHTTP(ctx, "http://127.0.0.1:19441/healthz"); err != nil {
 		return fmt.Errorf("capx-manager: %w (see %s)", err, filepath.Join(*workdir, "capx-manager.log"))
 	}
 	fmt.Println("all processes healthy")
@@ -527,68 +520,4 @@ func waitFor(ctx context.Context, what string, check func() (bool, string, error
 
 func insecureClient() *http.Client {
 	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
-}
-
-func waitHTTP(ctx context.Context, url string) error {
-	for {
-		resp, err := insecureClient().Get(url)
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("%s never became healthy: %v", url, err)
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
-}
-
-// capiCRDDir locates the CAPI core CRDs inside the module cache, so the
-// installed CRDs match the CAPI version CAPX is built against.
-func capiCRDDir() (string, error) {
-	cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/cluster-api")
-	cmd.Dir = *repoRoot
-	out, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("locating sigs.k8s.io/cluster-api module: %w", err)
-	}
-	return filepath.Join(string(bytes.TrimSpace(out)), "config", "crd", "bases"), nil
-}
-
-func labelCAPXCRDs(cfg *rest.Config) error {
-	c, err := client.New(cfg, client.Options{})
-	if err != nil {
-		return err
-	}
-	ctx := context.Background()
-	crds := &apiextensionsv1.CustomResourceDefinitionList{}
-	if err := c.List(ctx, crds); err != nil {
-		return err
-	}
-	for i := range crds.Items {
-		crd := &crds.Items[i]
-		if crd.Spec.Group != infrav1.GroupVersion.Group {
-			continue
-		}
-		if crd.Labels == nil {
-			crd.Labels = map[string]string{}
-		}
-		crd.Labels["cluster.x-k8s.io/v1beta1"] = "v1beta1"
-		if err := c.Update(ctx, crd); err != nil {
-			return fmt.Errorf("labelling CRD %s: %w", crd.Name, err)
-		}
-	}
-	return nil
-}
-
-func writeKubeconfig(cfg *rest.Config, path string) error {
-	kc := clientcmdapi.NewConfig()
-	kc.Clusters["envtest"] = &clientcmdapi.Cluster{Server: cfg.Host, CertificateAuthorityData: cfg.CAData}
-	kc.AuthInfos["envtest"] = &clientcmdapi.AuthInfo{ClientCertificateData: cfg.CertData, ClientKeyData: cfg.KeyData, Token: cfg.BearerToken}
-	kc.Contexts["envtest"] = &clientcmdapi.Context{Cluster: "envtest", AuthInfo: "envtest"}
-	kc.CurrentContext = "envtest"
-	return clientcmd.WriteToFile(*kc, path)
 }

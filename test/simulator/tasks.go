@@ -99,25 +99,83 @@ func (s *Simulator) pruneTasks(now time.Time) {
 // succeeded. The returned callback runs after the lock is released.
 type completeFn func() (after func(), failMsg string)
 
+type taskFailDecision struct {
+	fail     bool
+	leftover bool
+	code     string
+	message  string
+}
+
+// decideTaskFailure chooses whether this task should be injected as FAILED.
+// FailNext* one-shots take precedence over TaskFailureEvery.
+func (s *Simulator) decideTaskFailure(operation string) taskFailDecision {
+	s.faultsMu.Lock()
+	defer s.faultsMu.Unlock()
+	f := &s.cfg.Faults
+	code := f.TaskFailureCode
+	if code == "" {
+		code = "SIM-50000"
+	}
+	message := f.TaskFailureMessage
+	if message == "" {
+		message = "injected task failure"
+	}
+	switch operation {
+	case opVMCreate:
+		if f.FailNextCreates > 0 {
+			f.FailNextCreates--
+			return taskFailDecision{fail: true, leftover: f.LeftoverOnCreateFail, code: code, message: message}
+		}
+	case opVMDelete:
+		if f.FailNextDeletes > 0 {
+			f.FailNextDeletes--
+			return taskFailDecision{fail: true, code: code, message: message}
+		}
+	case opVMPowerOn:
+		if f.FailNextPowerOns > 0 {
+			f.FailNextPowerOns--
+			return taskFailDecision{fail: true, code: code, message: message}
+		}
+	}
+	if f.TaskFailureEvery > 0 && s.taskSeq.Add(1)%uint64(f.TaskFailureEvery) == 0 {
+		leftover := operation == opVMCreate && f.LeftoverOnCreateFail
+		return taskFailDecision{fail: true, leftover: leftover, code: code, message: message}
+	}
+	return taskFailDecision{}
+}
+
 // scheduleTask completes rec after d, either by running complete or, when
 // fault injection selects this task, by failing it.
 func (s *Simulator) scheduleTask(rec *taskRecord, d time.Duration, complete completeFn) {
-	injected := s.cfg.Faults.TaskFailureEvery > 0 && s.taskSeq.Add(1)%uint64(s.cfg.Faults.TaskFailureEvery) == 0
+	op := ""
+	if rec.task.Operation != nil {
+		op = *rec.task.Operation
+	}
+	decision := s.decideTaskFailure(op)
 	time.AfterFunc(d, func() {
 		var after func()
-		failed := injected
-		message := "injected task failure"
+		failed := decision.fail
+		message := decision.message
+		code := decision.code
 		s.store.mu.Lock()
 		now := time.Now().UTC()
-		if injected {
-			s.failTask(rec, now, message)
+		if decision.fail {
+			if decision.leftover {
+				// Materialize the entity (e.g. create VM) then mark the task failed
+				// so CAPX can adopt the leftover by name/UUID.
+				after, _ = complete()
+				s.failTask(rec, now, message, code)
+			} else {
+				s.failTask(rec, now, message, code)
+			}
 		} else {
 			var msg string
 			after, msg = complete()
 			if msg != "" {
 				failed = true
 				message = msg
-				s.failTask(rec, now, msg)
+				code = "SIM-50000"
+				s.failTask(rec, now, msg, code)
 			} else {
 				rec.task.Status = ptr.To(prismconfig.TASKSTATUS_SUCCEEDED)
 				rec.task.ProgressPercentage = ptr.To(100)
@@ -130,8 +188,11 @@ func (s *Simulator) scheduleTask(rec *taskRecord, d time.Duration, complete comp
 			s.markCreateFailed(*rec.task.ExtId, message)
 		}
 		s.store.mu.Unlock()
-		s.stats.taskCompleted(*rec.task.Operation, failed)
-		if after != nil && !failed {
+		s.stats.taskCompleted(op, failed)
+		if decision.fail {
+			s.stats.faultInjected("task_failure_" + op)
+		}
+		if after != nil && (!failed || decision.leftover) {
 			after()
 		}
 	})
@@ -184,7 +245,7 @@ func (s *Simulator) ensureCreateTask(attempt *createAttempt) {
 		if msg == "" {
 			msg = "vm create failed"
 		}
-		s.failTask(rec, now, msg)
+		s.failTask(rec, now, msg, "SIM-50000")
 	} else {
 		task.Status = ptr.To(prismconfig.TASKSTATUS_SUCCEEDED)
 		task.ProgressPercentage = ptr.To(100)
@@ -193,12 +254,15 @@ func (s *Simulator) ensureCreateTask(attempt *createAttempt) {
 	s.store.tasks[attempt.taskExtID] = rec
 }
 
-func (s *Simulator) failTask(rec *taskRecord, now time.Time, message string) {
+func (s *Simulator) failTask(rec *taskRecord, now time.Time, message, code string) {
 	rec.task.Status = ptr.To(prismconfig.TASKSTATUS_FAILED)
 	msg := prismerror.NewAppMessage()
 	msg.Message = ptr.To(message)
 	msg.ErrorGroup = ptr.To("INTERNAL_ERROR")
-	msg.Code = ptr.To("SIM-50000")
+	if code == "" {
+		code = "SIM-50000"
+	}
+	msg.Code = ptr.To(code)
 	rec.task.ErrorMessages = []prismerror.AppMessage{*msg}
 	rec.task.LegacyErrorMessage = ptr.To(message)
 	rec.task.CompletedTime = ptr.To(now)
