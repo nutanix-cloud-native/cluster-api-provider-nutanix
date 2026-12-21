@@ -393,6 +393,78 @@ func TestAnnotationReconcileKeepsAStoredRecordThatNoLongerFits(t *testing.T) {
 	assert.Equal(t, message, records[0].Status.FailureMessage)
 }
 
+func TestAnnotationReconcileDropsTombstoneWhenClusterIsGone(t *testing.T) {
+	t.Parallel()
+	nm := failingAnnotationMachine("worker-1", "uid-1", "failed to create VM worker-1: task failed")
+	nm.Labels = map[string]string{capiv1beta2.ClusterNameLabel: "prod"}
+	r := newAnnotationReconciler(t, nm)
+	require.NoError(t, r.Delete(context.Background(), nm))
+	r.eventHandler().Delete(context.Background(), event.TypedDeleteEvent[client.Object]{Object: nm}, &annotationRecordingQueue{})
+
+	_, err := r.Reconcile(context.Background(), requestFor(nm))
+	require.NoError(t, err)
+	assert.Empty(t, r.tombstones.pending(client.ObjectKeyFromObject(nm)))
+
+	_, err = r.Reconcile(context.Background(), requestFor(nm))
+	require.NoError(t, err)
+}
+
+func TestAnnotationReconcileRecoveryMarksClusterFallback(t *testing.T) {
+	t.Parallel()
+	md := workerDeployment("prod-md-0", "md-uid")
+	cluster := &capiv1beta2.Cluster{ObjectMeta: metav1.ObjectMeta{
+		Name: "prod", Namespace: "ns", UID: "cluster-uid",
+		Annotations: map[string]string{
+			failurepropagation.AnnotationKey: mustAnnotationDocument(t, failurepropagation.FailureRecord{
+				Spec: failurepropagation.NutanixMachineFailureSpec{
+					NutanixMachineRef: failurepropagation.FailureObjectRef{Name: "worker-1", UID: "uid-1"},
+				},
+				Status: failurepropagation.NutanixMachineFailureStatus{
+					FailureReason:  "CreateError",
+					FailureMessage: "failed to create VM worker-1: task failed",
+				},
+			}),
+		},
+	}}
+	nm := annotationMachine("worker-1", "uid-1")
+	nm.Labels = map[string]string{
+		capiv1beta2.ClusterNameLabel:           "prod",
+		capiv1beta2.MachineDeploymentNameLabel: md.Name,
+	}
+	r := newAnnotationReconciler(t, nm, md, cluster)
+
+	_, err := r.Reconcile(context.Background(), requestFor(nm))
+	require.NoError(t, err)
+	records := annotationRecords(t, r, cluster)
+	require.Len(t, records, 1)
+	assert.True(t, records[0].Status.Recovered)
+	assert.NotNil(t, records[0].Status.RecoveredTime)
+	assert.Empty(t, annotationRecords(t, r, md))
+}
+
+func TestAnnotationSweepDoesNotMarkAMachineTheCacheListMissed(t *testing.T) {
+	t.Parallel()
+	md := workerDeployment("prod-md-0", "md-uid")
+	md.Annotations[failurepropagation.AnnotationKey] = mustAnnotationDocument(t, failurepropagation.FailureRecord{
+		Spec: failurepropagation.NutanixMachineFailureSpec{
+			NutanixMachineRef: failurepropagation.FailureObjectRef{Name: "worker-1", UID: "uid-1"},
+		},
+		Status: failurepropagation.NutanixMachineFailureStatus{
+			FailureReason:  "CreateError",
+			FailureMessage: "failed to create VM worker-1: task failed",
+		},
+	})
+	live := failingAnnotationMachine("worker-1", "uid-1", "failed to create VM worker-1: task failed")
+	r := newAnnotationReconciler(t, md)
+	reader := newAnnotationReconciler(t, live)
+	r.APIReader = reader.Client
+
+	require.NoError(t, r.markAbsentOnParent(context.Background(), md, map[types.UID]struct{}{}))
+	records := annotationRecords(t, r, md)
+	require.Len(t, records, 1)
+	assert.False(t, records[0].Status.MachineDeleted)
+}
+
 func TestAnnotationReconcileRequeuesWhenParentCannotBeResolved(t *testing.T) {
 	t.Parallel()
 	nm := failingAnnotationMachine("worker-1", "uid-1", "failed to create VM worker-1: task failed")
@@ -892,15 +964,20 @@ func TestAnnotationReconcilePrunesDeletedHistoryAndKeepsLiveFailures(t *testing.
 	_, err = r.Reconcile(context.Background(), requestFor(live))
 	require.NoError(t, err)
 	records = annotationRecords(t, r, md)
-	assert.Len(t, records, failurepropagation.MaxAnnotationRecords)
+	assert.Len(t, records, failurepropagation.MaxAnnotationRecords+1)
 	var foundLive bool
+	deletedKept := 0
 	for _, record := range records {
 		if record.Spec.NutanixMachineRef.UID == "uid-live" {
 			foundLive = true
 			assert.False(t, record.Status.MachineDeleted)
+			continue
 		}
+		assert.True(t, record.Status.MachineDeleted)
+		deletedKept++
 	}
 	assert.True(t, foundLive)
+	assert.Equal(t, failurepropagation.MaxAnnotationRecords, deletedKept)
 }
 
 func TestAnnotationReconcileDoesNotPruneLiveFailuresOverTheCap(t *testing.T) {

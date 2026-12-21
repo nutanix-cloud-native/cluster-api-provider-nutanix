@@ -20,18 +20,22 @@ package e2e
 
 import (
 	"encoding/json"
+	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/nutanix-cloud-native/cluster-api-provider-nutanix/pkg/failurepropagation"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/utils/ptr"
 	capiv1beta2 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/test/framework"
 	"sigs.k8s.io/cluster-api/test/framework/clusterctl"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 
 	infrav1 "github.com/nutanix-cloud-native/cluster-api-provider-nutanix/api/v1beta1"
 )
@@ -82,7 +86,12 @@ var _ = Describe("NutanixMachine failure propagation", Label("failure-propagatio
 		})
 		Expect(template).NotTo(BeNil())
 		rendered := string(template)
-		rendered = regexp.MustCompile(`(?m)(image:\n\s+name: )\S+`).ReplaceAllString(rendered, "${1}"+missingFailurePropagationImage)
+		// The default template shares one NutanixMachineTemplate between the
+		// control plane and the workers. Only the worker copy gets the missing
+		// image, so the control plane can still initialize.
+		var err error
+		rendered, err = workerOnlyMissingImage(rendered, clusterName, missingFailurePropagationImage)
+		Expect(err).NotTo(HaveOccurred())
 		rendered = regexp.MustCompile(`nodeStartupTimeout: \S+`).ReplaceAllString(rendered, "nodeStartupTimeout: "+failurePropagationNodeStartupTimeout)
 		Expect(rendered).To(ContainSubstring(missingFailurePropagationImage))
 		Expect(rendered).To(ContainSubstring("nodeStartupTimeout: " + failurePropagationNodeStartupTimeout))
@@ -158,13 +167,18 @@ var _ = Describe("NutanixMachine failure propagation", Label("failure-propagatio
 
 		By("confirming the worker MachineDeployment annotation still has the image error")
 		var preserved failurepropagation.FailureRecord
-		for _, candidate := range machineDeploymentRecords(Default, c, namespace.Name, workerDeployment) {
-			if candidate.Spec.NutanixMachineRef.UID == failed.UID {
-				preserved = candidate
-				break
+		Eventually(func(g Gomega) {
+			preserved = failurepropagation.FailureRecord{}
+			for _, candidate := range machineDeploymentRecords(g, c, namespace.Name, workerDeployment) {
+				if candidate.Spec.NutanixMachineRef.UID == failed.UID {
+					preserved = candidate
+					break
+				}
 			}
-		}
-		Expect(preserved.Spec.NutanixMachineRef.UID).To(Equal(failed.UID))
+			g.Expect(preserved.Spec.NutanixMachineRef.UID).To(Equal(failed.UID))
+			g.Expect(preserved.Status.MachineDeleted).To(BeTrue())
+			g.Expect(preserved.Status.FailurePresentAtDeletion).To(BeTrue())
+		}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
 		Expect(preserved.Status.MachineDeleted).To(BeTrue())
 		Expect(preserved.Status.FailurePresentAtDeletion).To(BeTrue())
 		Expect(preserved.Status.FailureMessage).To(Equal(record.Status.FailureMessage))
@@ -173,6 +187,76 @@ var _ = Describe("NutanixMachine failure propagation", Label("failure-propagatio
 		Expect(preserved.Status.ResourceContext.Image.Name).To(Equal(missingFailurePropagationImage))
 	})
 })
+
+func workerOnlyMissingImage(rendered, clusterName, missingImage string) (string, error) {
+	workerTemplate := clusterName + "-mt-workers"
+	sharedTemplate := clusterName + "-mt-0"
+	docs := strings.Split(rendered, "\n---\n")
+	out := make([]string, 0, len(docs)+1)
+	var workerCopy string
+	rewroteDeployment := false
+	for _, doc := range docs {
+		trimmed := strings.TrimSpace(doc)
+		if trimmed == "" {
+			continue
+		}
+		obj := map[string]interface{}{}
+		if err := yaml.Unmarshal([]byte(trimmed), &obj); err != nil || obj["kind"] == nil {
+			out = append(out, trimmed)
+			continue
+		}
+		kind, _ := obj["kind"].(string)
+		meta, _ := obj["metadata"].(map[string]interface{})
+		name, _ := meta["name"].(string)
+		switch {
+		case kind == "NutanixMachineTemplate" && name == sharedTemplate:
+			raw, err := yaml.Marshal(obj)
+			if err != nil {
+				return "", err
+			}
+			clone := map[string]interface{}{}
+			if err := yaml.Unmarshal(raw, &clone); err != nil {
+				return "", err
+			}
+			cloneMeta, _ := clone["metadata"].(map[string]interface{})
+			if cloneMeta == nil {
+				return "", fmt.Errorf("worker template %s has no metadata", sharedTemplate)
+			}
+			cloneMeta["name"] = workerTemplate
+			if err := unstructured.SetNestedField(clone, missingImage, "spec", "template", "spec", "image", "name"); err != nil {
+				return "", err
+			}
+			copied, err := yaml.Marshal(clone)
+			if err != nil {
+				return "", err
+			}
+			workerCopy = string(copied)
+			out = append(out, trimmed)
+		case kind == "MachineDeployment":
+			refName, _, _ := unstructured.NestedString(obj, "spec", "template", "spec", "infrastructureRef", "name")
+			if refName != sharedTemplate {
+				out = append(out, trimmed)
+				break
+			}
+			if err := unstructured.SetNestedField(obj, workerTemplate, "spec", "template", "spec", "infrastructureRef", "name"); err != nil {
+				return "", err
+			}
+			rewritten, err := yaml.Marshal(obj)
+			if err != nil {
+				return "", err
+			}
+			out = append(out, strings.TrimSpace(string(rewritten)))
+			rewroteDeployment = true
+		default:
+			out = append(out, trimmed)
+		}
+	}
+	if workerCopy == "" || !rewroteDeployment {
+		return "", fmt.Errorf("cluster template did not contain worker template %s and a MachineDeployment that uses it", sharedTemplate)
+	}
+	out = append(out, strings.TrimSpace(workerCopy))
+	return strings.Join(out, "\n---\n") + "\n", nil
+}
 
 func machineDeploymentRecords(g Gomega, c client.Client, namespace, name string) []failurepropagation.FailureRecord {
 	md := &capiv1beta2.MachineDeployment{}

@@ -352,6 +352,8 @@ func setupNutanixMachineFailureAnnotationController(mgr manager.Manager, opts ..
 	if err != nil {
 		return fmt.Errorf("unable to create NutanixMachine failure annotation controller: %w", err)
 	}
+	// Direct reads so the sweep does not mark a machine deleted from a stale cache list.
+	failureCtrl.APIReader = mgr.GetAPIReader()
 	if err := failureCtrl.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to setup NutanixMachine failure annotation controller: %w", err)
 	}
@@ -532,7 +534,17 @@ func runManager(ctx context.Context, mgr manager.Manager, config *managerConfig)
 		return fmt.Errorf("unable to setup controllers: %w", err)
 	}
 
-	if err := setupNutanixMachineFailureAnnotationController(mgr, machineControllerOpts...); err != nil {
+	// Own rate limiter. This controller's queue keys are NutanixMachine
+	// namespace/name, the same keys the machine controller uses. Sharing one
+	// limiter would couple their per-item backoff.
+	annotationControllerOpts := []controllers.ControllerConfigOpts{
+		controllers.WithMaxConcurrentReconciles(config.concurrentReconcilesNutanixMachine),
+		controllers.WithRateLimiter(workqueue.NewTypedMaxOfRateLimiter(workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](1*time.Millisecond, 1000*time.Second), &workqueue.TypedBucketRateLimiter[reconcile.Request]{Limiter: rate.NewLimiter(rate.Limit(10), 100)})),
+	}
+	if config.skipNameValidation {
+		annotationControllerOpts = append(annotationControllerOpts, controllers.WithSkipNameValidation(true))
+	}
+	if err := setupNutanixMachineFailureAnnotationController(mgr, annotationControllerOpts...); err != nil {
 		return fmt.Errorf("unable to setup controllers: %w", err)
 	}
 

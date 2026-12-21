@@ -203,8 +203,9 @@ reason `RemovedDuringVMCreate`. An in-flight create that is still running does
 **not** create an entry, so successful creates do not leave noise.
 
 **On recovery**, if the machine still exists and no failure signal remains, set
-`recovered` on the existing entry and keep the previous error text. A later
-failure clears `recovered` and updates the text.
+`recovered` on every parent that still has that UID, including a Cluster copy
+written before the MachineDeployment existed, and keep the previous error text.
+A later failure clears `recovered` and updates the text.
 
 Progress conditions alone never create a failure entry.
 
@@ -240,9 +241,12 @@ uses an in-memory tombstone keyed by namespaced name **and UID**:
    `DeleteStateUnknown` stub (name/namespace only) is still stored so an
    existing record can be marked deleted by scanning parents in the namespace.
 2. Reconcile sees NotFound and **peeks** pending tombstones. The tombstone is
-   forgotten only after the parent patch succeeds. A failed patch (parent not
-   ready, conflict exhaustion, transient API error) requeues with the tombstone
-   still present.
+   forgotten after the parent patch succeeds. It is also forgotten when no
+   durable parent can exist anymore (the Cluster is already gone, or the
+   machine has no parent labels), so a deleted namespace does not retry for
+   the life of the process. A transient patch error requeues with the
+   tombstone still present. A live reconcile still retries while its parent
+   is not ready.
 3. If a replacement NutanixMachine appears under the same name, live reconcile
    flushes tombstones whose UID does not match the live object, then processes
    the live object. A deleted observation updates that UID only. It does not
@@ -323,6 +327,12 @@ It does not need write permission on NutanixMachine or Machine.
   fail together cannot make the parent annotation unwritable. The last record
   already stored is kept when dropping it is what would make the document fit,
   so a later tighter budget does not erase a failure that was already saved.
+- Cluster API copies MachineDeployment annotations onto each MachineSet.
+  `MachineSetAnnotationsFromMachineDeployment` skips a fixed list of keys, and
+  this annotation is not in that list, so each MachineSet receives a copy.
+  The controller does not read the MachineSet copy. The document is capped at
+  192 KiB, so the copy stays bounded. The MachineDeployment remains the worker
+  record because that is the object operators read after the Machine is gone.
 
 ## Operational use
 
