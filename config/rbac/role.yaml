@@ -50,12 +50,29 @@ rules:
   - cluster.x-k8s.io
   resources:
   - clusters/status
-  - machinedeployments
   - machinesets
   - machinesets/status
   verbs:
   - get
   - list
+  - watch
+- apiGroups:
+  - cluster.x-k8s.io
+  resources:
+  - machinedeployments
+  verbs:
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - controlplane.cluster.x-k8s.io
+  resources:
+  - kubeadmcontrolplanes
+  verbs:
+  - get
+  - list
+  - patch
   - watch
 - apiGroups:
   - infrastructure.cluster.x-k8s.io
