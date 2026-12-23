@@ -87,17 +87,24 @@ func buildVMMCodeClass() map[string]ErrorClass {
 
 	// Retriable.
 	for _, c := range []string{
-		"10005",          // API_NOT_ENABLED (VMM still deploying / upgrade in progress)
-		"32805",          // ETAG_MISMATCH
-		"30117",          // FILE_FAULT_ERROR
-		"34604",          // GC_PROFILE_ETAG_MISMATCH
+		"10005",                            // API_NOT_ENABLED (VMM still deploying / upgrade in progress)
+		"32805",                            // ETAG_MISMATCH
+		"30710", "32804", "32813", "32815", // ENTITY_MISMATCH
+		"30117",                   // FILE_FAULT_ERROR
+		"34604",                   // GC_PROFILE_ETAG_MISMATCH
+		"30118", "30128", "30129", // INSUFFICIENT_RESOURCES_ERROR
+		"34418",                   // NO_SCHEDULABLE_HOST_ERROR
+		"30132", "34405", "34406", // NO_SUITABLE_CLUSTER_ERROR
 		"10003",          // OPERATION_TIME_OUT_ERROR
 		"34023",          // POLICY_ETAG_MISMATCH
 		"34076", "34077", // POLICY_INTERNAL_ERROR
+		"31304", "31306", "34400", "34401", "34402", "34403", "34404", // RESOURCE_SHORTAGE_ERROR
+		"34416", "34417",
 		"10011", "10012", // RETRYABLE_ERROR
 		"27003", // TEMPLATE_PLACEMENT_POLICY_ETAG_MISMATCH
 		"27006", // TEMPLATE_PLACEMENT_POLICY_INTERNAL_ERROR
 		"30303", // VM_ETAG_MISMATCH
+		"30804", // VM_GPU_INSUFFICIENT_RESOURCES_ERROR
 		"31118", // VM_NGT_AGENT_RESTARTED
 		"31111", // VM_NGT_CONNECTION_ERROR
 		"31106", // VM_NGT_UPGRADE_TIMEOUT
@@ -152,8 +159,6 @@ func buildVMMCodeClass() map[string]ErrorClass {
 		"30111", "30134",
 		// DEPRECATION_ERROR
 		"10009", "10010",
-		// ENTITY_MISMATCH
-		"30710", "32804", "32813", "32815",
 		// ESXI_GUEST_TOOLS_UNAVAILABLE_ERROR
 		"30120",
 		// GC_PROFILE_CREATE_INVALID_ARGUMENT
@@ -186,8 +191,6 @@ func buildVMMCodeClass() map[string]ErrorClass {
 		"31200",
 		// IMAGE_NOT_FOUND_ERROR
 		"31201",
-		// INSUFFICIENT_RESOURCES_ERROR
-		"30118", "30128", "30129",
 		// INTERNAL_ERROR (VMM-10000 only; not in RETRYABLE_ERROR group)
 		"10000",
 		// INVALID_ARGUMENT
@@ -203,12 +206,8 @@ func buildVMMCodeClass() map[string]ErrorClass {
 		"32816",
 		// NO_POLICY_COMPLIANT_CLUSTER_ERROR
 		"34410", "34411", "34412", "34413", "34414",
-		// NO_SCHEDULABLE_HOST_ERROR
-		"34418",
 		// NO_STORAGE_POLICY_COMPLIANT_CONTAINER_ERROR
 		"34415",
-		// NO_SUITABLE_CLUSTER_ERROR
-		"30132", "34405", "34406",
 		// PARTIALLY_CONFIGURED_VM
 		"32818",
 		// POLICY_ETAG_INVALID
@@ -228,9 +227,6 @@ func buildVMMCodeClass() map[string]ErrorClass {
 		"34060",
 		// POLICY_UNAUTHORIZED_REQUEST
 		"34000", "34001",
-		// RESOURCE_SHORTAGE_ERROR
-		"31304", "31306", "34400", "34401", "34402", "34403", "34404",
-		"34416", "34417",
 		// SUBNET_ACCESS_DENIED_ERROR
 		"30605",
 		// SUBNET_NOT_FOUND_ERROR
@@ -290,8 +286,6 @@ func buildVMMCodeClass() map[string]ErrorClass {
 		"30301",
 		// VM_ETAG_MISSING
 		"30300",
-		// VM_GPU_INSUFFICIENT_RESOURCES_ERROR
-		"30804",
 		// VM_GPU_NOT_FOUND
 		"30800",
 		// VM_GPU_UNSUPPORTED_OPERATION
@@ -532,6 +526,20 @@ func IsAcceptedError(err error) bool {
 // device, so callers must only treat it as a GPU shortage for VMs that request GPUs.
 var gpuShortageCodes = map[string]bool{"VMM-30804": true, "VMM-31304": true}
 
+// capacityShortageCodes are Prism VMM codes that mean the cluster cannot place or
+// power the VM right now (hosts/clusters/resources/GPUs busy or short). Callers
+// can retry with a bounded budget. GPU-spec machines should prefer
+// IsGPUInsufficientResources for VMM-30804/VMM-31304 so they use the GPU wait path.
+var capacityShortageCodes = map[string]bool{
+	"VMM-30118": true, "VMM-30128": true, "VMM-30129": true, // INSUFFICIENT_RESOURCES_ERROR
+	"VMM-31304": true, "VMM-31306": true, // RESOURCE_SHORTAGE_ERROR
+	"VMM-34400": true, "VMM-34401": true, "VMM-34402": true, "VMM-34403": true, "VMM-34404": true, // RESOURCE_SHORTAGE_ERROR
+	"VMM-34416": true, "VMM-34417": true, // RESOURCE_SHORTAGE_ERROR
+	"VMM-34418": true,                                       // NO_SCHEDULABLE_HOST_ERROR
+	"VMM-30132": true, "VMM-34405": true, "VMM-34406": true, // NO_SUITABLE_CLUSTER_ERROR
+	"VMM-30804": true, // VM_GPU_INSUFFICIENT_RESOURCES_ERROR
+}
+
 // IsGPUInsufficientResources reports whether a VM create or power-on failed
 // because no matching GPU was free, so callers can wait for one (as for
 // ErrNoAvailableGPUs) instead of failing terminally. Any other terminal code
@@ -543,6 +551,27 @@ func IsGPUInsufficientResources(err error) bool {
 	var found bool
 	for _, m := range prismCodes(err) {
 		if gpuShortageCodes[m.Code] {
+			found = true
+			continue
+		}
+		if class, ok := lookupCode(m.Code); ok && class == ClassTerminal && m.Code != "VMM-10000" {
+			return false
+		}
+	}
+	return found
+}
+
+// IsCapacityShortage reports whether err is a Prism capacity/scheduling shortage
+// that may succeed later (hosts free up, other VMs power off, etc.). Any other
+// terminal code except VMM-10000 wins, as in IsGPUInsufficientResources. It does
+// not replace IsGPUInsufficientResources for GPU-spec machines.
+func IsCapacityShortage(err error) bool {
+	if err == nil || IsTerminalError(err) {
+		return false
+	}
+	var found bool
+	for _, m := range prismCodes(err) {
+		if capacityShortageCodes[m.Code] {
 			found = true
 			continue
 		}
